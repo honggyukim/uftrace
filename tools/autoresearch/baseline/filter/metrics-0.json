@@ -1,0 +1,15 @@
+{
+  "rc": 0,
+  "report_rc": 255,
+  "replay_rc": 255,
+  "counts": {},
+  "plain_seconds": 0.06480619399997067,
+  "record_seconds": 1.3767048710000154,
+  "trace_bytes": 3517129,
+  "checks": {
+    "filter/0/runtime": true,
+    "filter/0/decode": false,
+    "filter/0/count/ar_filter_target": false,
+    "filter/0/count/ar_leaf": false
+  }
+}

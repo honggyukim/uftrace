@@ -1,0 +1,12 @@
+[
+ {"id":"basic","result":55,"counts":{"ar_parent":1,"ar_leaf":10}},
+ {"id":"recursion","result":10,"counts":{"ar_recursive":10}},
+ {"id":"exception","result":15,"counts":{"ar_raise":5,"ar_leaf":5}},
+ {"id":"native","result":65,"counts":{"ar_native":1,"ar_leaf":10}},
+ {"id":"threads","result":60,"counts":{"ar_worker":4,"ar_leaf":20}},
+ {"id":"async","result":60,"counts":{"ar_leaf":20}},
+ {"id":"fork","result":30,"counts":{"ar_child":2,"ar_leaf":10}},
+ {"id":"spawn","result":30,"counts":{"ar_child":2,"ar_leaf":10}},
+ {"id":"stress","result":200010000,"counts":{"ar_leaf":20000}},
+ {"id":"filter","result":5,"options":["-F","ar_filter_target"],"counts":{"ar_filter_target":1,"ar_leaf":1}}
+]

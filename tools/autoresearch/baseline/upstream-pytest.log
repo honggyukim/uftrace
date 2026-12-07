@@ -1,0 +1,31 @@
+  TEST     test_python
+Start 12 tests without worker pool
+
+Python test case          Result
+--------------------------------
+001 basic               : OK
+002 filter_F            : OK
+003 filter_N            : OK
+004 filter_FN           : OK
+005 srcline             : OK
+006 filter_time         : OK
+007 filter_depth        : OK
+008 file_var            : OK
+009 libcall_single      : OK
+010 libcall_none        : OK
+011 libcall_nested      : OK
+012 os_exit             : OK
+
+
+runtime test stats
+====================
+total    12  Tests executed (success: 100.00%)
+  OK:    12  Test succeeded
+  OK:     0  Test succeeded (with some fixup)
+  NG:     0  Different test result
+  NZ:     0  Non-zero return value
+  SG:     0  Abnormal exit by signal
+  TM:     0  Test ran too long
+  BI:     0  Build failed
+  LA:     0  Unsupported Language
+  SK:     0  Skipped
