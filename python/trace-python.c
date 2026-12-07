@@ -124,13 +124,13 @@ struct uftrace_python_filter {
 
 /* track filter state - depth and time filters are handled in libmcount */
 struct uftrace_python_filter_state {
-	enum filter_mode mode;
 	int count_in;
 	int count_out;
 };
 
-/* global filter state - multiprocess will have their own copy */
-static struct uftrace_python_filter_state filter_state;
+/* Filter mode is shared; nesting belongs to each traced thread. */
+static enum filter_mode filter_mode;
+static __thread struct uftrace_python_filter_state filter_state;
 
 /* control tracing of library calls (like python standard library) */
 enum uftrace_python_libcall_mode {
@@ -142,11 +142,8 @@ enum uftrace_python_libcall_mode {
 /* global libcall state */
 static enum uftrace_python_libcall_mode libcall_mode = UFT_PY_LIBCALL_SINGLE;
 
-/*
- * maintain the depth of library calls - multiprocess will have their own copy,
- * but it won't work with multi-threaded cases.
- */
-static int libcall_count;
+/* Library call nesting is independent in each Python thread. */
+static __thread int libcall_count;
 
 /* functions in libmcount.so */
 static void (*cygprof_enter)(unsigned long child, unsigned long parent);
@@ -471,7 +468,7 @@ static void init_filters(void)
 	int i;
 
 	if (filter_str == NULL) {
-		filter_state.mode = FILTER_MODE_NONE;
+		filter_mode = FILTER_MODE_NONE;
 		return;
 	}
 
@@ -482,7 +479,7 @@ static void init_filters(void)
 			ptype = PATT_SIMPLE;
 	}
 
-	filter_state.mode = FILTER_MODE_OUT;
+	filter_mode = FILTER_MODE_OUT;
 	strv_split(&fsv, filter_str, ";");
 	strv_for_each(&fsv, str, i) {
 		struct uftrace_python_filter *filter;
@@ -494,7 +491,7 @@ static void init_filters(void)
 		}
 		else {
 			filter->mode = FILTER_MODE_IN;
-			filter_state.mode = FILTER_MODE_IN;
+			filter_mode = FILTER_MODE_IN;
 		}
 
 		if (strpbrk(str, REGEX_CHARS))
@@ -548,7 +545,7 @@ static bool apply_filters(const char *event, struct uftrace_python_symbol *sym, 
 	if (filter_state.count_out > 0)
 		return true;
 
-	if (filter_state.mode == FILTER_MODE_IN) {
+	if (filter_mode == FILTER_MODE_IN) {
 		if (filter_state.count_in > 0)
 			return false;
 
@@ -557,7 +554,7 @@ static bool apply_filters(const char *event, struct uftrace_python_symbol *sym, 
 
 		return true;
 	}
-	if (filter_state.mode == FILTER_MODE_OUT) {
+	if (filter_mode == FILTER_MODE_OUT) {
 		if (filter && filter->mode == FILTER_MODE_OUT && !is_entry)
 			return true;
 	}
@@ -946,7 +943,8 @@ static PyObject *uftrace_trace_python(PyObject *self, PyObject *args)
 	static PyObject *first_frame;
 	const char *event;
 	struct uftrace_python_symbol *sym;
-	bool is_pyfunc;
+	bool is_pyfunc, is_entry;
+	static __thread unsigned int profile_depth;
 
 	if (!PyArg_ParseTuple(args, "OsO", &frame, &event, &args_tuple))
 		Py_RETURN_NONE;
@@ -957,12 +955,25 @@ static PyObject *uftrace_trace_python(PyObject *self, PyObject *args)
 	if (skip_first_frame && frame == first_frame)
 		Py_RETURN_NONE;
 
+	/*
+	 * A profile hook can be installed while Python frames are active
+	 * (e.g. threading._bootstrap_inner). Their returns have no matching
+	 * entry event. Ignore them before updating the filter state.
+	 */
+	is_entry = !strcmp(event, "call") || !strcmp(event, "c_call");
+	if (is_entry)
+		profile_depth++;
+	else if (profile_depth)
+		profile_depth--;
+	else
+		Py_RETURN_NONE;
+
 	is_pyfunc = !strcmp(event, "call") || !strcmp(event, "return");
 	sym = convert_function_addr(frame, args_tuple, is_pyfunc);
 	if (sym == NULL)
 		Py_RETURN_NONE;
 
-	if (filter_state.mode != FILTER_MODE_NONE && apply_filters(event, sym, is_pyfunc))
+	if (filter_mode != FILTER_MODE_NONE && apply_filters(event, sym, is_pyfunc))
 		Py_RETURN_NONE;
 
 	if (!strcmp(event, "call") || !strcmp(event, "c_call")) {

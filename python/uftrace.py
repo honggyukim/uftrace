@@ -38,6 +38,11 @@ new_globals["__file__"] = pathname
 sys.path.insert(0, os.path.dirname(pathname))
 
 code = open(sys.argv[0]).read()
+import threading
+threading.setprofile(uftrace_python.trace)
 sys.setprofile(uftrace_python.trace)
-exec(code, new_globals)
-sys.setprofile(None)
+try:
+    exec(code, new_globals)
+finally:
+    sys.setprofile(None)
+    threading.setprofile(None)
