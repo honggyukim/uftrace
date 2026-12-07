@@ -45,10 +45,17 @@ sys.path.insert(0, os.path.dirname(pathname))
 
 with open(pathname, "rb") as source:
     code = compile(source.read(), pathname, "exec")
-threading.setprofile(uftrace_python.trace)
-sys.setprofile(uftrace_python.trace)
-try:
-    exec(code, new_globals)
-finally:
-    sys.setprofile(None)
-    threading.setprofile(None)
+def run_script(code, script_globals):
+    # The script executes in __main__ and may rebind globals such as sys.
+    setprofile = sys.setprofile
+    set_thread_profile = threading.setprofile
+    trace = uftrace_python.trace
+    set_thread_profile(trace)
+    setprofile(trace)
+    try:
+        exec(code, script_globals)
+    finally:
+        setprofile(None)
+        set_thread_profile(None)
+
+run_script(code, new_globals)
