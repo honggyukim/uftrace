@@ -50,7 +50,51 @@ assert first() + work() == 3
     print("PASS duplicate_symbols")
 
 
-CASES = {"duplicate_symbols": duplicate_symbols}
+def fork_growth(uftrace, cwd):
+    workload = script(cwd, """import os
+
+def worker(n):
+    for i in range(6000):
+        name = "worker_%d_%d_" % (n, i) + "x" * 180
+        exec("def " + name + "(): return 1\\n" + name + "()")
+
+children = []
+for n in range(3):
+    pid = os.fork()
+    if pid == 0:
+        worker(n)
+        os._exit(0)
+    children.append(pid)
+for pid in children:
+    assert os.waitpid(pid, 0)[1] == 0
+print("RESULT OK")
+""")
+    output = run([uftrace, "record", "--no-pager", "-d", "trace", workload],
+                 cwd)
+    assert "RESULT OK" in output, output
+    symtab = (cwd / "trace/python.fake.sym").read_bytes()
+    dbginfo = (cwd / "trace/python.fake.dbg").read_bytes()
+    assert b"\0" not in symtab and b"\0" not in dbginfo
+    symbols = {}
+    for line in symtab.splitlines():
+        fields = line.split()
+        if len(fields) == 3 and fields[2].startswith(b"worker_"):
+            symbols[fields[2]] = int(fields[0], 16)
+    expected = {f"worker_{n}_{i}_".encode() + b"x" * 180
+                for n in range(3) for i in range(6000)}
+    assert symbols.keys() == expected, f"missing symbols: {len(expected - symbols.keys())}"
+    assert len(set(symbols.values())) == 18000
+    debug = {}
+    for line in dbginfo.splitlines():
+        fields = line.split()
+        if len(fields) == 3 and fields[0] == b"F:" and fields[2].startswith(b"worker_"):
+            debug[fields[2]] = int(fields[1], 16)
+    assert debug == symbols, "wrong debug addresses"
+    run([uftrace, "report", "--no-pager", "-d", "trace"], cwd)
+    print("PASS fork_growth (18000 symbols, 18000 debug addresses)")
+
+
+CASES = {"duplicate_symbols": duplicate_symbols, "fork_growth": fork_growth}
 
 
 def main():
