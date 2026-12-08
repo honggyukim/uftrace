@@ -94,7 +94,33 @@ print("RESULT OK")
     print("PASS fork_growth (18000 symbols, 18000 debug addresses)")
 
 
-CASES = {"duplicate_symbols": duplicate_symbols, "fork_growth": fork_growth}
+def write_failure(uftrace, cwd):
+    # /dev/full fails writes without exhausting the host filesystem.
+    for suffix, kind in (("sym", "symbol"), ("dbg", "debug")):
+        case = cwd / suffix
+        case.mkdir()
+        workload = script(case, f"""import os
+for i in range(600):
+    name = "func_%04d" % i
+    exec("def " + name + "(): return 1\\n" + name + "()")
+os.symlink("/dev/full", os.path.join(os.environ["UFTRACE_DIR"],
+                                    "python.fake.{suffix}"))
+print("RESULT OK", flush=True)
+""")
+        output = run([uftrace, "record", "--no-pager", "-d", "trace", workload],
+                     case)
+        assert "RESULT OK" in output, output
+        assert (f"failed to write Python {kind} file" in output or
+                f"failed to close Python {kind} file" in output), (
+                    f"missing {kind} write warning")
+    print("PASS write_failure (symbol and debug warnings)")
+
+
+CASES = {
+    "duplicate_symbols": duplicate_symbols,
+    "fork_growth": fork_growth,
+    "write_failure": write_failure,
+}
 
 
 def main():

@@ -357,19 +357,16 @@ static void write_symtab(const char *dirname)
 	buf += UFTRACE_PYTHON_SYMTAB_HDRSZ;
 	len = symtab->offset - UFTRACE_PYTHON_SYMTAB_HDRSZ;
 
-	while (len) {
-		int size = fwrite(buf, 1, len, fp);
-
-		if (size < 0)
-			pr_err("failed to write python symbol file");
-
-		len -= size;
-		buf += size;
+	if (fwrite(buf, 1, len, fp) != len || ferror(fp))
+		pr_warn("failed to write Python symbol file: %m\n");
+	else {
+		/* special symbol needed for the old symbol file format */
+		if (fprintf(fp, "%016x %c %s\n", symtab->count + 1, '?', "__sym_end") < 0)
+			pr_warn("failed to write Python symbol file: %m\n");
 	}
 
-	/* special symbol needed for the old symbol file format */
-	fprintf(fp, "%016x %c %s\n", symtab->count + 1, '?', "__sym_end");
-	fclose(fp);
+	if (fclose(fp) == EOF)
+		pr_warn("failed to close Python symbol file: %m\n");
 
 out:
 	munmap(symtab, uftrace_symtab_size);
@@ -456,17 +453,11 @@ static void write_dbginfo(const char *dirname)
 	buf += UFTRACE_PYTHON_SYMTAB_HDRSZ;
 	len = dbg_info->offset - UFTRACE_PYTHON_SYMTAB_HDRSZ;
 
-	while (len) {
-		int size = fwrite(buf, 1, len, fp);
+	if (fwrite(buf, 1, len, fp) != len || ferror(fp))
+		pr_warn("failed to write Python debug file: %m\n");
 
-		if (size < 0)
-			pr_err("failed to write python symbol file");
-
-		len -= size;
-		buf += size;
-	}
-
-	fclose(fp);
+	if (fclose(fp) == EOF)
+		pr_warn("failed to close Python debug file: %m\n");
 
 out:
 	munmap(dbg_info, uftrace_dbginfo_size);
