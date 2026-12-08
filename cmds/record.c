@@ -25,6 +25,7 @@
 #include "utils/kernel.h"
 #include "utils/list.h"
 #include "utils/perf.h"
+#include "utils/python-symtab.h"
 #include "utils/shmem.h"
 #include "utils/symbol.h"
 #include "utils/utils.h"
@@ -2122,7 +2123,95 @@ after_save:
 		chown_directory(opts->dirname);
 }
 
-static int do_main_loop(int ready[], struct uftrace_opts *opts, int pid)
+/*
+ * A signal such as SIGKILL prevents the Python extension destructor from
+ * writing its tables.  The recorder can still recover committed entries
+ * from the named shared memory after the target exits.
+ */
+static void recover_python_table(struct uftrace_opts *opts, const char *id,
+				 int pid, bool debug)
+{
+	char name[UFTRACE_PYTHON_SHMEM_NAME_LEN];
+	char *path = NULL, *tmp = NULL;
+	struct stat st;
+	struct flock lock = { .l_type = F_RDLCK, .l_whence = SEEK_SET };
+	union uftrace_python_symtab *table = MAP_FAILED, hdr;
+	FILE *fp;
+	int fd, out, len = 0;
+	bool failed = false, temp_created = false;
+
+	python_shmem_name(name, sizeof(name), id, pid, debug);
+	fd = uftrace_shmem_open(name, O_RDONLY, 0);
+	if (fd < 0)
+		return;
+
+	/* Do not wait indefinitely for a surviving process holding the lock. */
+	if (fcntl(fd, F_SETLK, &lock) < 0 || fstat(fd, &st) < 0 ||
+	    st.st_size < UFTRACE_PYTHON_SYMTAB_HDRSZ || st.st_size > UINT32_MAX)
+		goto fail;
+
+	table = mmap(NULL, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+	if (table == MAP_FAILED)
+		goto fail;
+
+	hdr.val = __atomic_load_n(&table->val, __ATOMIC_ACQUIRE);
+	if (hdr.offset < UFTRACE_PYTHON_SYMTAB_HDRSZ || hdr.offset > st.st_size)
+		goto fail;
+
+	xasprintf(&path, "%s/%s.%s", opts->dirname, UFTRACE_PYTHON_SYMTAB_NAME,
+		  debug ? "dbg" : "sym");
+	xasprintf(&tmp, "%s.tmp-XXXXXX", path);
+	out = mkstemp(tmp);
+	if (out < 0)
+		goto fail;
+	temp_created = true;
+	fp = fdopen(out, "w");
+	if (!fp) {
+		close(out);
+		goto fail;
+	}
+
+	if (!debug)
+		len = fprintf(fp, "# symbols: %u\n", hdr.count);
+	len += fprintf(fp, "# path name: %s\n", UFTRACE_PYTHON_SYMTAB_NAME);
+	if (ferror(fp) || len < 0 || len > UFTRACE_PYTHON_SYMTAB_HDRSZ - 2)
+		failed = true;
+	else if (fprintf(fp, "#%*s\n", UFTRACE_PYTHON_SYMTAB_HDRSZ - 2 - len, "") < 0)
+		failed = true;
+
+	if (!failed) {
+		size_t size = hdr.offset - UFTRACE_PYTHON_SYMTAB_HDRSZ;
+		const char *data = (const char *)table + UFTRACE_PYTHON_SYMTAB_HDRSZ;
+
+		if (fwrite(data, 1, size, fp) != size || ferror(fp))
+			failed = true;
+	}
+	if (!failed && !debug && fprintf(fp, "%016x ? __sym_end\n", hdr.count + 1) < 0)
+		failed = true;
+	if (fclose(fp) == EOF)
+		failed = true;
+	if (failed || rename(tmp, path) < 0)
+		goto fail;
+
+	pr_dbg("recovered Python %s table (%u entries)\n", debug ? "debug" : "symbol",
+	       hdr.count);
+	uftrace_shmem_unlink(name);
+	goto out;
+
+fail:
+	pr_warn("failed to recover Python %s table from %s\n", debug ? "debug" : "symbol",
+		name);
+	if (temp_created)
+		unlink(tmp);
+out:
+	if (table != MAP_FAILED)
+		munmap(table, st.st_size);
+	close(fd);
+	free(tmp);
+	free(path);
+}
+
+static int do_main_loop(int ready[], struct uftrace_opts *opts, int pid, const char *python_id)
 {
 	int ret;
 	struct writer_data wd;
@@ -2180,11 +2269,16 @@ static int do_main_loop(int ready[], struct uftrace_opts *opts, int pid)
 	ret = stop_tracing(&wd, opts);
 	finish_writers(&wd, opts);
 
+	if (ret == UFTRACE_EXIT_SIGNALED) {
+		recover_python_table(opts, python_id, pid, false);
+		recover_python_table(opts, python_id, pid, true);
+	}
 	write_symbol_files(&wd, opts);
 	return ret;
 }
 
-static int do_child_exec(int ready[], struct uftrace_opts *opts, int argc, char *argv[])
+static int do_child_exec(int ready[], struct uftrace_opts *opts, int argc, char *argv[],
+			 const char *python_id)
 {
 	uint64_t dummy;
 	char *shebang = NULL;
@@ -2281,6 +2375,8 @@ static int do_child_exec(int ready[], struct uftrace_opts *opts, int argc, char 
 	if (is_python) {
 		char *python_path = NULL;
 
+		setenv("UFTRACE_PY_SHMEM_ID", python_id, 1);
+
 		if (getenv("PYTHONPATH"))
 			python_path = strdup(getenv("PYTHONPATH"));
 
@@ -2312,6 +2408,13 @@ int command_record(int argc, char *argv[], struct uftrace_opts *opts)
 	int ready[2];
 	int ret = -1;
 	char *channel = NULL;
+	char python_id[48];
+	struct timespec ts = { 0 };
+
+	/* Distinguish shared memory from earlier recordings with reused PIDs. */
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	snprintf(python_id, sizeof(python_id), "%lx-%lx-%x",
+		 (unsigned long)ts.tv_sec, (unsigned long)ts.tv_nsec, getpid());
 
 	/* apply script-provided options */
 	if (opts->script_file)
@@ -2340,9 +2443,9 @@ int command_record(int argc, char *argv[], struct uftrace_opts *opts)
 
 	if (pid == 0) {
 		if (opts->keep_pid)
-			ret = do_main_loop(ready, opts, getppid());
+			ret = do_main_loop(ready, opts, getppid(), python_id);
 		else
-			do_child_exec(ready, opts, argc, argv);
+			do_child_exec(ready, opts, argc, argv, python_id);
 
 		if (channel) {
 			unlink(channel);
@@ -2352,9 +2455,9 @@ int command_record(int argc, char *argv[], struct uftrace_opts *opts)
 	}
 
 	if (opts->keep_pid)
-		do_child_exec(ready, opts, argc, argv);
+		do_child_exec(ready, opts, argc, argv, python_id);
 	else
-		ret = do_main_loop(ready, opts, pid);
+		ret = do_main_loop(ready, opts, pid, python_id);
 
 	if (channel) {
 		unlink(channel);
