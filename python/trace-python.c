@@ -11,17 +11,20 @@
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 
+#include <errno.h>
 #include <fcntl.h>
 #include <fnmatch.h>
 #include <pthread.h>
 #include <regex.h>
 #include <stdint.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 
 #include "uftrace.h"
 #include "utils/arch.h"
 #include "utils/filter.h"
 #include "utils/list.h"
+#include "utils/python-symtab.h"
 #include "utils/rbtree.h"
 #include "utils/shmem.h"
 #include "utils/symbol.h"
@@ -35,7 +38,7 @@ struct uftrace_py_state {
 /* pointer to python tracing function (for libpython2.7) */
 static PyObject *uftrace_func __maybe_unused;
 
-/* RB tree of python_symbol to map code object to address */
+/* RB tree of python_symbol to map function names and locations to addresses */
 static struct rb_root code_tree = RB_ROOT;
 
 /* name of the python script file it's running */
@@ -50,14 +53,12 @@ static int main_dir_len;
 /* initial size of the symbol table and unit size for increment */
 #define UFTRACE_PYTHON_SYMTAB_SIZE (1 * 1024 * 1024)
 
-/* size of the symbol table header (including the padding) */
-#define UFTRACE_PYTHON_SYMTAB_HDRSZ (48)
+/* name of the shared memory region for the symbol table */
+static char uftrace_shmem_name[UFTRACE_PYTHON_SHMEM_NAME_LEN];
+static pid_t symtab_owner;
 
-/* name of the shared memory region for symbol table: /uftrace-python-PID */
-static char uftrace_shmem_name[32];
-
-/* name of the shared memory region for debug info : /uftrace-python-dbg-PID */
-static char uftrace_shmem_dbg_name[32];
+/* name of the shared memory region for debug info */
+static char uftrace_shmem_dbg_name[UFTRACE_PYTHON_SHMEM_NAME_LEN];
 
 /* file descriptor of the symbol table in a shared memory */
 static int uftrace_shmem_fd;
@@ -77,25 +78,6 @@ static bool skip_first_frame;
 /* whether it should collect srcline info */
 static bool need_dbg_info = true;
 
-/*
- * Symbol table header in a shared memory.
- *
- * It consists of count and offset, but they are combined into a val for
- * atomic update in case of multi-processing.  It also has some padding
- * before the actual data, and it will be converted to comments when it
- * writes the symtab to a file.
- *
- * The rest area in the shared memory is the content of the symbol file.
- */
-union uftrace_python_symtab {
-	uint64_t val; /* for atomic update */
-	struct {
-		uint32_t count; /* number of symbols */
-		uint32_t offset; /* next position to write */
-	};
-	char padding[UFTRACE_PYTHON_SYMTAB_HDRSZ];
-};
-
 /* maintain a symbol table for .sym file */
 static union uftrace_python_symtab *symtab;
 
@@ -106,6 +88,9 @@ static union uftrace_python_symtab *dbg_info;
 struct uftrace_python_symbol {
 	struct rb_node node;
 	char *name;
+	char *file;
+	long line;
+	bool is_pyfunc;
 	uint32_t addr;
 	uint32_t flag;
 };
@@ -224,7 +209,9 @@ static void find_libmcount_funcs(void)
 
 static void init_symtab(void)
 {
-	snprintf(uftrace_shmem_name, sizeof(uftrace_shmem_name), "/uftrace-python-%d", getpid());
+	symtab_owner = getpid();
+	python_shmem_name(uftrace_shmem_name, sizeof(uftrace_shmem_name),
+			  getenv("UFTRACE_PY_SHMEM_ID"), symtab_owner, false);
 
 	uftrace_shmem_fd = uftrace_shmem_open(uftrace_shmem_name, O_RDWR | O_CREAT | O_TRUNC,
 					      UFTRACE_SHMEM_PERMISSION_MODE);
@@ -245,59 +232,90 @@ static void init_symtab(void)
 	uftrace_symtab_size = UFTRACE_PYTHON_SYMTAB_SIZE;
 }
 
+/*
+ * POSIX record locks are owned by the process, unlike flock() locks
+ * inherited through fork().  Within a process the Python GIL serializes
+ * profile calls.
+ */
+static void lock_table(int fd, short type)
+{
+	struct flock lock = {
+		.l_type = type,
+		.l_whence = SEEK_SET,
+	};
+
+	while (fcntl(fd, F_SETLKW, &lock) < 0) {
+		if (errno != EINTR)
+			pr_err("failed to lock Python symbol table: %m");
+	}
+}
+
+/* The caller holds the file lock.  Never shrink a mapping grown by a child. */
+static union uftrace_python_symtab *resize_table(union uftrace_python_symtab *table,
+						unsigned int *size, int fd, uint64_t needed)
+{
+	struct stat st;
+	uint64_t new_size;
+	void *data;
+
+	if (needed <= *size)
+		return table;
+	if (needed > UINT32_MAX)
+		pr_err("Python symbol table is too large");
+	if (fstat(fd, &st) < 0)
+		pr_err("failed to get Python shared memory size: %m");
+
+	new_size = st.st_size;
+	if (new_size < needed) {
+		new_size = ALIGN(needed, UFTRACE_PYTHON_SYMTAB_SIZE);
+		if (new_size > UINT32_MAX)
+			new_size = needed;
+		if (ftruncate(fd, new_size) < 0)
+			pr_err("failed to resize Python shared memory: %m");
+	}
+
+	data = mremap(table, *size, new_size, MREMAP_MAYMOVE);
+	if (data == MAP_FAILED)
+		pr_err("failed to remap Python shared memory: %m");
+
+	*size = new_size;
+	return data;
+}
+
 static uint32_t get_new_sym_addr(const char *name, bool is_libcall)
 {
-	union uftrace_python_symtab old_hdr, new_hdr, tmp_hdr;
-	char *data = (void *)symtab;
-	int entry_size = strlen(name) + 20; /* addr(16) + spaces(2) + type(1) + newline(1) */
+	union uftrace_python_symtab hdr;
+	char *buf;
+	int len;
+	uint64_t end;
 
-	old_hdr.val = symtab->val;
+	lock_table(uftrace_shmem_fd, F_WRLCK);
+	hdr.val = symtab->val;
+	hdr.count++;
+	len = xasprintf(&buf, "%016x %c %s\n", hdr.count, is_libcall ? 'P' : 'T', name);
+	end = (uint64_t)hdr.offset + len;
+	symtab = resize_table(symtab, &uftrace_symtab_size, uftrace_shmem_fd, end);
 
-	/* this loop is needed to handle concurrent updates for multi-processing */
-	while (true) {
-		new_hdr.count = old_hdr.count + 1;
-		new_hdr.offset = old_hdr.offset + entry_size;
-
-		/* atomic update of header (count + offset) */
-		tmp_hdr.val = __sync_val_compare_and_swap(&symtab->val, old_hdr.val, new_hdr.val);
-		if (tmp_hdr.val == old_hdr.val)
-			break;
-
-		old_hdr.val = tmp_hdr.val;
-	}
-
-	if (new_hdr.offset >= uftrace_symtab_size) {
-		unsigned new_symtab_size = uftrace_symtab_size + UFTRACE_PYTHON_SYMTAB_SIZE;
-
-		pr_dbg("try to increase the shared memory for %s (new size=%uMB)\n",
-		       uftrace_shmem_name, new_symtab_size / (1024 * 1024));
-
-		/* increase the file size */
-		if (ftruncate(uftrace_shmem_fd, new_symtab_size) < 0)
-			pr_err("failed to resize the shared memory for %s", uftrace_shmem_name);
-
-		/* remap the symbol table, this might result in a new address  */
-		data = mremap(symtab, uftrace_symtab_size, new_symtab_size, MREMAP_MAYMOVE);
-		if (data == MAP_FAILED)
-			pr_err("failed to mmap shared memory for %s", uftrace_shmem_name);
-
-		/* update the address and size of the symbol table */
-		symtab = (void *)data;
-		uftrace_symtab_size = new_symtab_size;
-	}
-
-	/* add the symbol table contents (in the old format) */
-	snprintf(data + old_hdr.offset, entry_size + 1, "%016x %c %s\n", new_hdr.count,
-		 is_libcall ? 'P' : 'T', name);
-	return new_hdr.count;
+	/* Copy only the reserved bytes, not the terminating NUL. */
+	memcpy((char *)symtab + hdr.offset, buf, len);
+	hdr.offset = end;
+	__atomic_store_n(&symtab->val, hdr.val, __ATOMIC_RELEASE);
+	lock_table(uftrace_shmem_fd, F_UNLCK);
+	free(buf);
+	return hdr.count;
 }
 
 static void write_symtab(const char *dirname)
 {
 	char *filename = NULL;
 	FILE *fp;
-	void *buf = (void *)symtab;
+	void *buf;
 	unsigned len;
+
+	lock_table(uftrace_shmem_fd, F_WRLCK);
+	symtab = resize_table(symtab, &uftrace_symtab_size, uftrace_shmem_fd,
+			      symtab->offset);
+	buf = symtab;
 
 	xasprintf(&filename, "%s/%s.sym", dirname, UFTRACE_PYTHON_SYMTAB_NAME);
 
@@ -305,7 +323,7 @@ static void write_symtab(const char *dirname)
 	free(filename);
 	if (fp == NULL) {
 		pr_warn("writing symbol table of python program failed: %m");
-		return;
+		goto out;
 	}
 
 	pr_dbg("writing the python symbol table (count=%u)\n", symtab->count);
@@ -322,29 +340,31 @@ static void write_symtab(const char *dirname)
 	buf += UFTRACE_PYTHON_SYMTAB_HDRSZ;
 	len = symtab->offset - UFTRACE_PYTHON_SYMTAB_HDRSZ;
 
-	while (len) {
-		int size = fwrite(buf, 1, len, fp);
-
-		if (size < 0)
-			pr_err("failed to write python symbol file");
-
-		len -= size;
-		buf += size;
+	if (fwrite(buf, 1, len, fp) != len || ferror(fp))
+		pr_warn("failed to write Python symbol file: %m\n");
+	else {
+		/* special symbol needed for the old symbol file format */
+		if (fprintf(fp, "%016x %c %s\n", symtab->count + 1, '?', "__sym_end") < 0)
+			pr_warn("failed to write Python symbol file: %m\n");
 	}
 
-	/* special symbol needed for the old symbol file format */
-	fprintf(fp, "%016x %c %s\n", symtab->count + 1, '?', "__sym_end");
-	fclose(fp);
+	if (fclose(fp) == EOF)
+		pr_warn("failed to close Python symbol file: %m\n");
 
+out:
 	munmap(symtab, uftrace_symtab_size);
+	symtab = NULL;
 	close(uftrace_shmem_fd);
-	uftrace_shmem_unlink(uftrace_shmem_name);
+	/* A forked child must not remove the recorder's recovery handle. */
+	if (getpid() == symtab_owner)
+		uftrace_shmem_unlink(uftrace_shmem_name);
 }
 
 static void init_dbginfo(void)
 {
-	snprintf(uftrace_shmem_dbg_name, sizeof(uftrace_shmem_dbg_name), "/uftrace-python-dbg-%d",
-		 getpid());
+	symtab_owner = getpid();
+	python_shmem_name(uftrace_shmem_dbg_name, sizeof(uftrace_shmem_dbg_name),
+			  getenv("UFTRACE_PY_SHMEM_ID"), getpid(), true);
 
 	uftrace_shmem_dbg_fd = uftrace_shmem_open(
 		uftrace_shmem_dbg_name, O_RDWR | O_CREAT | O_TRUNC, UFTRACE_SHMEM_PERMISSION_MODE);
@@ -367,48 +387,21 @@ static void init_dbginfo(void)
 
 static void update_dbg_info(const char *name, uint64_t addr, const char *file, int line)
 {
-	union uftrace_python_symtab old_hdr, new_hdr, tmp_hdr;
-	char *data = (void *)dbg_info;
-	char *buf = NULL;
-	int entry_size = xasprintf(&buf, "F: %" PRIx64 " %s\nL: %d %s\n", addr, name, line, file);
+	union uftrace_python_symtab hdr;
+	char *buf;
+	int len = xasprintf(&buf, "F: %" PRIx64 " %s\nL: %d %s\n", addr, name, line, file);
+	uint64_t end;
 
-	old_hdr.val = dbg_info->val;
+	lock_table(uftrace_shmem_dbg_fd, F_WRLCK);
+	hdr.val = dbg_info->val;
+	end = (uint64_t)hdr.offset + len;
+	dbg_info = resize_table(dbg_info, &uftrace_dbginfo_size, uftrace_shmem_dbg_fd, end);
 
-	/* this loop is needed to handle concurrent updates for multi-processing */
-	while (true) {
-		new_hdr.count = old_hdr.count + 1;
-		new_hdr.offset = old_hdr.offset + entry_size;
-
-		/* atomic update of header (count + offset) */
-		tmp_hdr.val = __sync_val_compare_and_swap(&dbg_info->val, old_hdr.val, new_hdr.val);
-		if (tmp_hdr.val == old_hdr.val)
-			break;
-
-		old_hdr.val = tmp_hdr.val;
-	}
-
-	if (new_hdr.offset >= uftrace_dbginfo_size) {
-		unsigned new_dbginfo_size = uftrace_dbginfo_size + UFTRACE_PYTHON_SYMTAB_SIZE;
-
-		pr_dbg("try to increase the shared memory for %s (new size=%uMB)\n",
-		       uftrace_shmem_dbg_name, new_dbginfo_size / (1024 * 1024));
-
-		/* increase the file size */
-		if (ftruncate(uftrace_shmem_dbg_fd, new_dbginfo_size) < 0)
-			pr_err("failed to resize the shared memory for %s", uftrace_shmem_dbg_name);
-
-		/* remap the debug info, this might result in a new address  */
-		data = mremap(dbg_info, uftrace_dbginfo_size, new_dbginfo_size, MREMAP_MAYMOVE);
-		if (data == MAP_FAILED)
-			pr_err("failed to mmap shared memory for %s", uftrace_shmem_dbg_name);
-
-		/* update the address and size of the debug info table */
-		dbg_info = (void *)data;
-		uftrace_dbginfo_size = new_dbginfo_size;
-	}
-
-	/* add the debug info file contents */
-	snprintf(data + old_hdr.offset, entry_size + 1, "%s", buf);
+	memcpy((char *)dbg_info + hdr.offset, buf, len);
+	hdr.count++;
+	hdr.offset = end;
+	__atomic_store_n(&dbg_info->val, hdr.val, __ATOMIC_RELEASE);
+	lock_table(uftrace_shmem_dbg_fd, F_UNLCK);
 	free(buf);
 }
 
@@ -416,8 +409,13 @@ static void write_dbginfo(const char *dirname)
 {
 	char *filename = NULL;
 	FILE *fp;
-	void *buf = (void *)dbg_info;
+	void *buf;
 	unsigned len = 0;
+
+	lock_table(uftrace_shmem_dbg_fd, F_WRLCK);
+	dbg_info = resize_table(dbg_info, &uftrace_dbginfo_size, uftrace_shmem_dbg_fd,
+			      dbg_info->offset);
+	buf = dbg_info;
 
 	xasprintf(&filename, "%s/%s.dbg", dirname, UFTRACE_PYTHON_SYMTAB_NAME);
 
@@ -425,7 +423,7 @@ static void write_dbginfo(const char *dirname)
 	free(filename);
 	if (fp == NULL) {
 		pr_warn("writing debug info of python program failed: %m");
-		return;
+		goto out;
 	}
 
 	pr_dbg("writing the python debug info (count=%u)\n", dbg_info->count);
@@ -442,21 +440,19 @@ static void write_dbginfo(const char *dirname)
 	buf += UFTRACE_PYTHON_SYMTAB_HDRSZ;
 	len = dbg_info->offset - UFTRACE_PYTHON_SYMTAB_HDRSZ;
 
-	while (len) {
-		int size = fwrite(buf, 1, len, fp);
+	if (fwrite(buf, 1, len, fp) != len || ferror(fp))
+		pr_warn("failed to write Python debug file: %m\n");
 
-		if (size < 0)
-			pr_err("failed to write python symbol file");
+	if (fclose(fp) == EOF)
+		pr_warn("failed to close Python debug file: %m\n");
 
-		len -= size;
-		buf += size;
-	}
-
-	fclose(fp);
-
+out:
 	munmap(dbg_info, uftrace_dbginfo_size);
+	dbg_info = NULL;
 	close(uftrace_shmem_dbg_fd);
-	uftrace_shmem_unlink(uftrace_shmem_dbg_name);
+	/* A forked child must not remove the recorder's recovery handle. */
+	if (getpid() == symtab_owner)
+		uftrace_shmem_unlink(uftrace_shmem_dbg_name);
 }
 
 static void init_filters(void)
@@ -698,14 +694,25 @@ static PyObject *get_trace_function(void)
 	return state->trace_func;
 }
 
-static bool is_string_type(PyObject *utf8)
+static const char *get_c_string(PyObject *utf8, PyObject **encoded)
 {
-	return PyUnicode_Check(utf8);
-}
+	const char *str;
 
-static char *get_c_string(PyObject *utf8)
-{
-	return (char *)PyUnicode_AsUTF8(utf8);
+	if (!utf8 || !PyUnicode_Check(utf8))
+		return NULL;
+
+	str = PyUnicode_AsUTF8(utf8);
+	if (str)
+		return str;
+
+	/* Filesystem paths and dynamically generated names may contain surrogates. */
+	PyErr_Clear();
+	*encoded = PyUnicode_AsEncodedString(utf8, "utf-8", "backslashreplace");
+	if (*encoded)
+		return PyBytes_AsString(*encoded);
+
+	PyErr_Clear();
+	return NULL;
 }
 
 /* the name should be 'PyInit_' + <module name> */
@@ -762,14 +769,9 @@ static PyObject *get_trace_function(void)
 	return uftrace_func;
 }
 
-static bool is_string_type(PyObject *str)
+static const char *get_c_string(PyObject *str, PyObject **encoded)
 {
-	return PyString_Check(str);
-}
-
-static char *get_c_string(PyObject *str)
-{
-	return (char *)PyString_AsString(str);
+	return str && PyString_Check(str) ? PyString_AsString(str) : NULL;
 }
 
 #endif /* HAVE_LIBPYTHON2 */
@@ -777,6 +779,8 @@ static char *get_c_string(PyObject *str)
 static char *get_python_funcname(PyObject *frame, PyObject *code, bool *is_main)
 {
 	PyObject *name, *global;
+	PyObject *encoded_name = NULL, *encoded_mod = NULL;
+	const char *name_str, *mod_str;
 	char *func_name = NULL;
 
 	*is_main = false;
@@ -786,16 +790,20 @@ static char *get_python_funcname(PyObject *frame, PyObject *code, bool *is_main)
 	else
 		name = PyObject_GetAttrString(code, "co_name");
 
+	name_str = get_c_string(name, &encoded_name);
+	if (!name_str) {
+		PyErr_Clear();
+		name_str = "<unknown>";
+	}
+
 	/* prepend module name if available */
 	global = PyObject_GetAttrString(frame, "f_globals");
-	if (global && name) {
+	if (global) {
 		PyObject *mod = PyDict_GetItemString(global, "__name__");
-		char *name_str = get_c_string(name);
 
 		/* 'mod' is a borrowed reference */
-		if (mod && is_string_type(mod)) {
-			char *mod_str = get_c_string(mod);
-
+		mod_str = get_c_string(mod, &encoded_mod);
+		if (mod_str) {
 			/* skip __main__. prefix for functions in the main module */
 			if (!strcmp(mod_str, "__main__"))
 				*is_main = true;
@@ -804,10 +812,14 @@ static char *get_python_funcname(PyObject *frame, PyObject *code, bool *is_main)
 		}
 		Py_DECREF(global);
 	}
+	else
+		PyErr_Clear();
 
-	if (func_name == NULL && name)
-		func_name = strdup(get_c_string(name));
+	if (func_name == NULL)
+		func_name = xstrdup(name_str);
 
+	Py_XDECREF(encoded_mod);
+	Py_XDECREF(encoded_name);
 	Py_XDECREF(name);
 	return func_name;
 }
@@ -815,7 +827,9 @@ static char *get_python_funcname(PyObject *frame, PyObject *code, bool *is_main)
 static char *get_c_funcname(PyObject *frame, PyObject *code)
 {
 	PyObject *name, *mod;
+	PyObject *encoded_name = NULL, *encoded_mod = NULL;
 	PyCFunctionObject *cfunc;
+	const char *name_str, *mod_str;
 	char *func_name = NULL;
 
 	if (!PyCFunction_Check(code))
@@ -828,16 +842,24 @@ static char *get_c_funcname(PyObject *frame, PyObject *code)
 	else
 		name = PyObject_GetAttrString(code, "__name__");
 
+	name_str = get_c_string(name, &encoded_name);
+	if (!name_str) {
+		PyErr_Clear();
+		name_str = "<unknown>";
+	}
+
 	/* prepend module name if available */
 	mod = cfunc->m_module;
-
-	if (mod && is_string_type(mod))
-		xasprintf(&func_name, "%s.%s", get_c_string(mod), get_c_string(name));
-	else if (strchr(get_c_string(name), '.'))
-		func_name = xstrdup(get_c_string(name));
+	mod_str = get_c_string(mod, &encoded_mod);
+	if (mod_str)
+		xasprintf(&func_name, "%s.%s", mod_str, name_str);
+	else if (strchr(name_str, '.'))
+		func_name = xstrdup(name_str);
 	else
-		xasprintf(&func_name, "%s.%s", "builtins", get_c_string(name));
+		xasprintf(&func_name, "%s.%s", "builtins", name_str);
 
+	Py_XDECREF(encoded_mod);
+	Py_XDECREF(encoded_name);
 	Py_XDECREF(name);
 	return func_name;
 }
@@ -848,10 +870,11 @@ static struct uftrace_python_symbol *convert_function_addr(PyObject *frame, PyOb
 	struct rb_node *parent = NULL;
 	struct rb_node **p = &code_tree.rb_node;
 	struct uftrace_python_symbol *iter, *new_sym;
-	PyObject *code;
+	PyObject *code, *file_obj = NULL, *encoded_file = NULL;
 	const char *file_name = NULL;
 	char *func_name;
 	bool is_main = false;
+	long line = 0;
 	int cmp;
 
 	if (is_pyfunc) {
@@ -869,21 +892,45 @@ static struct uftrace_python_symbol *convert_function_addr(PyObject *frame, PyOb
 	else
 		func_name = get_c_funcname(frame, code);
 
-	/* code is not used anymore */
-	Py_DECREF(code);
-
-	if (func_name == NULL)
+	if (func_name == NULL) {
+		Py_DECREF(code);
 		return NULL;
+	}
+
+	/* Python functions with the same name may have different source locations. */
+	if (is_pyfunc) {
+		PyObject *obj = PyObject_GetAttrString(code, "co_firstlineno");
+
+		file_obj = PyObject_GetAttrString(code, "co_filename");
+		file_name = get_c_string(file_obj, &encoded_file);
+		if (obj) {
+			line = PyLong_AsLong(obj);
+			Py_DECREF(obj);
+		}
+		PyErr_Clear();
+
+		/* check if this function is from the same directory as the main script */
+		if (main_dir && file_name && !strncmp(file_name, main_dir, main_dir_len) &&
+		    file_name[main_dir_len] == '/')
+			is_main = true;
+	}
 
 	while (*p) {
 		parent = *p;
 		iter = rb_entry(parent, struct uftrace_python_symbol, node);
 
-		/* compare func_name */
 		cmp = strcmp(iter->name, func_name);
+		if (cmp == 0)
+			cmp = (int)iter->is_pyfunc - (int)is_pyfunc;
+		if (cmp == 0)
+			cmp = strcmp(iter->file, file_name ? file_name : "");
+		if (cmp == 0 && iter->line != line)
+			cmp = iter->line < line ? -1 : 1;
+
 		if (cmp == 0) {
 			free(func_name);
-			return iter;
+			new_sym = iter;
+			goto out;
 		}
 		if (cmp < 0)
 			p = &parent->rb_left;
@@ -891,43 +938,28 @@ static struct uftrace_python_symbol *convert_function_addr(PyObject *frame, PyOb
 			p = &parent->rb_right;
 	}
 
-	if (main_dir && PyObject_HasAttrString(code, "co_filename")) {
-		PyObject *obj;
-
-		obj = PyObject_GetAttrString(code, "co_filename");
-		file_name = get_c_string(obj);
-		Py_DECREF(obj);
-
-		/* check if this function is from the same directory as the main script */
-		if (!strncmp(file_name, main_dir, main_dir_len) && file_name[main_dir_len] == '/')
-			is_main = true;
-	}
-
 	new_sym = xmalloc(sizeof(*new_sym));
 	new_sym->addr = get_new_sym_addr(func_name, !is_main);
 	new_sym->name = func_name;
+	new_sym->file = xstrdup(file_name ? file_name : "");
+	new_sym->line = line;
+	new_sym->is_pyfunc = is_pyfunc;
 	new_sym->flag = is_main ? 0 : UFT_PYSYM_F_LIBCALL;
 
-	if (need_dbg_info) {
-		if (file_name && PyObject_HasAttrString(code, "co_firstlineno")) {
-			PyObject *obj;
-			int line;
-
-			if (!strcmp(file_name, "<string>") && main_file)
-				file_name = main_file;
-
-			obj = PyObject_GetAttrString(code, "co_firstlineno");
-			line = PyLong_AsLong(obj);
-			Py_DECREF(obj);
-
-			update_dbg_info(func_name, new_sym->addr, file_name, line);
-		}
+	if (need_dbg_info && file_name && line > 0) {
+		if (!strcmp(file_name, "<string>") && main_file)
+			file_name = main_file;
+		update_dbg_info(func_name, new_sym->addr, file_name, line);
 	}
-
-	/* keep the refcount of the code object to keep it alive */
 
 	rb_link_node(&new_sym->node, parent, p);
 	rb_insert_color(&new_sym->node, &code_tree);
+
+out:
+	/* The borrowed strings above must outlive their last use. */
+	Py_XDECREF(encoded_file);
+	Py_XDECREF(file_obj);
+	Py_DECREF(code);
 
 	return new_sym;
 }
@@ -1084,9 +1116,10 @@ static void __attribute__((destructor)) uftrace_trace_python_finish(void)
 	if (dirname == NULL)
 		dirname = UFTRACE_DIR_NAME;
 
-	write_symtab(dirname);
+	if (symtab && symtab != MAP_FAILED)
+		write_symtab(dirname);
 
-	if (need_dbg_info)
+	if (dbg_info && dbg_info != MAP_FAILED)
 		write_dbginfo(dirname);
 
 	remove_filters();
@@ -1097,7 +1130,11 @@ static void __attribute__((destructor)) uftrace_trace_python_finish(void)
 
 static PyObject *uftrace_trace_python_exit(PyObject *self, PyObject *obj)
 {
-	int n = PyLong_AsLong(obj);
+	int n;
+
+	if (!PyArg_Parse(obj, "i", &n))
+		return NULL;
+
 	uftrace_trace_python_finish();
 	_exit(n);
 	return NULL;
