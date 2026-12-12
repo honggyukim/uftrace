@@ -64,13 +64,21 @@ def run_script(code, script_globals, module=None):
         set_thread_profile(None)
 
 if module_name is None:
-    new_globals = globals()
+    import types
+
+    # Give the target the same independent __main__ namespace as a direct
+    # script execution.  Pickle and multiprocessing look up this module.
+    main = types.ModuleType("__main__")
+    new_globals = main.__dict__
     new_globals["__file__"] = pathname
-    # This is a script execution, not a module execution of the uftrace wrapper.
-    # multiprocessing.spawn uses __spec__ to reconstruct the main module.
     new_globals["__spec__"] = None
     new_globals["__package__"] = None
     new_globals["__cached__"] = None
+    new_globals["__builtins__"] = __builtins__
+    if sys.version_info >= (3, 3):
+        from importlib.machinery import SourceFileLoader
+        new_globals["__loader__"] = SourceFileLoader("__main__", pathname)
+    sys.modules["__main__"] = main
     sys.path.insert(0, os.path.dirname(pathname))
 
     with open(pathname, "rb") as source:
