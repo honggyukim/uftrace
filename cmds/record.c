@@ -2124,9 +2124,8 @@ after_save:
 }
 
 /*
- * A signal such as SIGKILL prevents the Python extension destructor from
- * writing its tables.  The recorder can still recover committed entries
- * from the named shared memory after the target exits.
+ * Publish committed entries after recording.  A target may exit before
+ * its children, or SIGKILL may prevent its Python destructor from running.
  */
 static void recover_python_table(struct uftrace_opts *opts, const char *id,
 				 int pid, bool debug)
@@ -2195,7 +2194,6 @@ static void recover_python_table(struct uftrace_opts *opts, const char *id,
 
 	pr_dbg("recovered Python %s table (%u entries)\n", debug ? "debug" : "symbol",
 	       hdr.count);
-	uftrace_shmem_unlink(name);
 	goto out;
 
 fail:
@@ -2207,6 +2205,7 @@ out:
 	if (table != MAP_FAILED)
 		munmap(table, st.st_size);
 	close(fd);
+	uftrace_shmem_unlink(name);
 	free(tmp);
 	free(path);
 }
@@ -2228,6 +2227,12 @@ static int do_main_loop(int ready[], struct uftrace_opts *opts, int pid, const c
 
 		ret = stop_tracing(&wd, opts);
 		finish_writers(&wd, opts);
+		for (int debug = 0; debug < 2; debug++) {
+			char name[UFTRACE_PYTHON_SHMEM_NAME_LEN];
+
+			python_shmem_name(name, sizeof(name), python_id, pid, debug);
+			uftrace_shmem_unlink(name);
+		}
 		return ret;
 	}
 
@@ -2269,10 +2274,10 @@ static int do_main_loop(int ready[], struct uftrace_opts *opts, int pid, const c
 	ret = stop_tracing(&wd, opts);
 	finish_writers(&wd, opts);
 
-	if (ret == UFTRACE_EXIT_SIGNALED) {
-		recover_python_table(opts, python_id, pid, false);
-		recover_python_table(opts, python_id, pid, true);
-	}
+	/* Publish tables after all collected tasks, including spawned
+	 * interpreters, have finished writing their symbols. */
+	recover_python_table(opts, python_id, pid, false);
+	recover_python_table(opts, python_id, pid, true);
 	write_symbol_files(&wd, opts);
 	return ret;
 }
@@ -2374,8 +2379,11 @@ static int do_child_exec(int ready[], struct uftrace_opts *opts, int argc, char 
 
 	if (is_python) {
 		char *python_path = NULL;
+		char owner[32];
 
+		snprintf(owner, sizeof(owner), "%d", getpid());
 		setenv("UFTRACE_PY_SHMEM_ID", python_id, 1);
+		setenv("UFTRACE_PY_SHMEM_PID", owner, 1);
 
 		if (getenv("PYTHONPATH"))
 			python_path = strdup(getenv("PYTHONPATH"));
