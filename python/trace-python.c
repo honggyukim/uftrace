@@ -34,7 +34,7 @@ struct uftrace_py_state {
 /* pointer to python tracing function (for libpython2.7) */
 static PyObject *uftrace_func __maybe_unused;
 
-/* RB tree of python_symbol to map code object to address */
+/* RB tree of python_symbol to map function names and locations to addresses */
 static struct rb_root code_tree = RB_ROOT;
 
 /* name of the python script file it's running */
@@ -105,6 +105,9 @@ static union uftrace_python_symtab *dbg_info;
 struct uftrace_python_symbol {
 	struct rb_node node;
 	char *name;
+	char *file;
+	long line;
+	bool is_pyfunc;
 	uint32_t addr;
 	uint32_t flag;
 };
@@ -880,6 +883,7 @@ static struct uftrace_python_symbol *convert_function_addr(PyObject *frame, PyOb
 	const char *file_name = NULL;
 	char *func_name;
 	bool is_main = false;
+	long line = 0;
 	int cmp;
 
 	if (is_pyfunc) {
@@ -902,16 +906,40 @@ static struct uftrace_python_symbol *convert_function_addr(PyObject *frame, PyOb
 		return NULL;
 	}
 
+	/* Python functions with the same name may have different source locations. */
+	if (is_pyfunc) {
+		PyObject *obj = PyObject_GetAttrString(code, "co_firstlineno");
+
+		file_obj = PyObject_GetAttrString(code, "co_filename");
+		file_name = get_c_string(file_obj, &encoded_file);
+		if (obj) {
+			line = PyLong_AsLong(obj);
+			Py_DECREF(obj);
+		}
+		PyErr_Clear();
+
+		/* check if this function is from the same directory as the main script */
+		if (main_dir && file_name && !strncmp(file_name, main_dir, main_dir_len) &&
+		    file_name[main_dir_len] == '/')
+			is_main = true;
+	}
+
 	while (*p) {
 		parent = *p;
 		iter = rb_entry(parent, struct uftrace_python_symbol, node);
 
-		/* compare func_name */
 		cmp = strcmp(iter->name, func_name);
+		if (cmp == 0)
+			cmp = (int)iter->is_pyfunc - (int)is_pyfunc;
+		if (cmp == 0)
+			cmp = strcmp(iter->file, file_name ? file_name : "");
+		if (cmp == 0 && iter->line != line)
+			cmp = iter->line < line ? -1 : 1;
+
 		if (cmp == 0) {
 			free(func_name);
-			Py_DECREF(code);
-			return iter;
+			new_sym = iter;
+			goto out;
 		}
 		if (cmp < 0)
 			p = &parent->rb_left;
@@ -919,49 +947,28 @@ static struct uftrace_python_symbol *convert_function_addr(PyObject *frame, PyOb
 			p = &parent->rb_right;
 	}
 
-	if (main_dir && PyObject_HasAttrString(code, "co_filename")) {
-		file_obj = PyObject_GetAttrString(code, "co_filename");
-		file_name = get_c_string(file_obj, &encoded_file);
-		if (!file_name)
-			PyErr_Clear();
-
-		/* check if this function is from the same directory as the main script */
-		if (file_name && !strncmp(file_name, main_dir, main_dir_len) &&
-		    file_name[main_dir_len] == '/')
-			is_main = true;
-	}
-
 	new_sym = xmalloc(sizeof(*new_sym));
 	new_sym->addr = get_new_sym_addr(func_name, !is_main);
 	new_sym->name = func_name;
+	new_sym->file = xstrdup(file_name ? file_name : "");
+	new_sym->line = line;
+	new_sym->is_pyfunc = is_pyfunc;
 	new_sym->flag = is_main ? 0 : UFT_PYSYM_F_LIBCALL;
 
-	if (need_dbg_info) {
-		if (file_name && PyObject_HasAttrString(code, "co_firstlineno")) {
-			PyObject *obj;
-			int line;
-
-			if (!strcmp(file_name, "<string>") && main_file)
-				file_name = main_file;
-
-			obj = PyObject_GetAttrString(code, "co_firstlineno");
-			if (obj) {
-				line = PyLong_AsLong(obj);
-				Py_DECREF(obj);
-				if (!PyErr_Occurred())
-					update_dbg_info(func_name, new_sym->addr, file_name, line);
-			}
-			PyErr_Clear();
-		}
+	if (need_dbg_info && file_name && line > 0) {
+		if (!strcmp(file_name, "<string>") && main_file)
+			file_name = main_file;
+		update_dbg_info(func_name, new_sym->addr, file_name, line);
 	}
 
+	rb_link_node(&new_sym->node, parent, p);
+	rb_insert_color(&new_sym->node, &code_tree);
+
+out:
 	/* The borrowed strings above must outlive their last use. */
 	Py_XDECREF(encoded_file);
 	Py_XDECREF(file_obj);
 	Py_DECREF(code);
-
-	rb_link_node(&new_sym->node, parent, p);
-	rb_insert_color(&new_sym->node, &code_tree);
 
 	return new_sym;
 }
