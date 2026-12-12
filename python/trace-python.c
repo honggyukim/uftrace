@@ -1050,7 +1050,11 @@ static void __attribute__((destructor)) uftrace_trace_python_finish(void)
 
 static PyObject *uftrace_trace_python_exit(PyObject *self, PyObject *obj)
 {
-	int n = PyLong_AsLong(obj);
+	int n;
+
+	if (!PyArg_Parse(obj, "i", &n))
+		return NULL;
+
 	uftrace_trace_python_finish();
 	_exit(n);
 	return NULL;
