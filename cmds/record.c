@@ -1595,7 +1595,34 @@ static void find_in_path(char *exename, char *buf, size_t len)
 	strv_free(&strv);
 }
 
-static void check_binary(struct uftrace_opts *opts)
+/* Recognize the usual CPython executable names, not arbitrary ELF files. */
+static bool is_python_command(int argc, char *argv[])
+{
+#if defined(HAVE_LIBPYTHON2) || defined(HAVE_LIBPYTHON3)
+	const char *name = uftrace_basename(argv[0]);
+
+	if (strncmp(name, "python", 6))
+		return false;
+	name += 6;
+	if (*name && (*name < '0' || *name > '9'))
+		return false;
+	if (strspn(name, "0123456789.") != strlen(name))
+		return false;
+
+	/* Only script and module execution; leave other interpreter modes alone. */
+	if (argc > 1 && argv[1][0] != '-')
+		return true;
+#ifdef HAVE_LIBPYTHON3
+	if (argc > 2 && !strcmp(argv[1], "-m"))
+		return true;
+#endif
+	return false;
+#else
+	return false;
+#endif
+}
+
+static void check_binary(struct uftrace_opts *opts, int argc, char *argv[])
 {
 	int fd;
 	int chk;
@@ -1674,6 +1701,11 @@ again:
 			pr_err_ns("Cannot check '%s'\n", opts->exename);
 		else
 			pr_err_ns(STATIC_MSG, opts->exename);
+	}
+
+	if (is_python_command(argc, argv)) {
+		opts->force = true;
+		opts->no_sched = true;
 	}
 
 	if (!opts->force) {
@@ -2198,23 +2230,28 @@ static int do_child_exec(int ready[], struct uftrace_opts *opts, int argc, char 
 		strv_free(&path_names);
 	}
 
-	if (shebang) {
-		char *s, *p;
-		int i;
+	if (shebang || is_python_command(argc, argv)) {
+		int i = 0;
+
+		if (shebang) {
+			char *s = str_ltrim(shebang);
+			char *p = strchr(s, ' ');
 
 #if defined(HAVE_LIBPYTHON2) || defined(HAVE_LIBPYTHON3)
-		if (strstr(shebang, "python"))
-			is_python = true;
+			if (strstr(shebang, "python"))
+				is_python = true;
 #endif
-		s = str_ltrim(shebang);
+			if (p != NULL)
+				*p++ = '\0';
 
-		p = strchr(s, ' ');
-		if (p != NULL)
-			*p++ = '\0';
-
-		strv_append(&new_args, s);
-		if (p != NULL)
-			strv_append(&new_args, p);
+			strv_append(&new_args, s);
+			if (p != NULL)
+				strv_append(&new_args, p);
+		}
+		else {
+			is_python = true;
+			strv_append(&new_args, argv[i++]);
+		}
 
 		if (is_python) {
 			strv_append(&new_args, "-m");
@@ -2227,7 +2264,7 @@ static int do_child_exec(int ready[], struct uftrace_opts *opts, int argc, char 
 			opts->libcall = false;
 		}
 
-		for (i = 0; i < argc; i++)
+		for (; i < argc; i++)
 			strv_append(&new_args, argv[i]);
 
 		argc = new_args.nr;
@@ -2280,7 +2317,7 @@ int command_record(int argc, char *argv[], struct uftrace_opts *opts)
 	if (opts->script_file)
 		parse_script_opt(opts);
 
-	check_binary(opts);
+	check_binary(opts, argc, argv);
 	check_perf_event(opts);
 
 	if (!opts->nop) {

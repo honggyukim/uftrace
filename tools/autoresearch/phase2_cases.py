@@ -116,10 +116,48 @@ print("RESULT OK", flush=True)
     print("PASS write_failure (symbol and debug warnings)")
 
 
+def python_command(uftrace, cwd):
+    # Direct scripts need neither a shebang nor the executable bit.
+    direct = cwd / "direct.py"
+    direct.write_text("""import sys
+
+def ar_direct(): return 42
+
+assert __spec__ is None
+assert sys.argv[1:] == ["arg"]
+print("RESULT", ar_direct())
+""")
+    package = cwd / "ar_pkg"
+    package.mkdir()
+    (package / "__init__.py").write_text("")
+    (package / "helper.py").write_text("def ar_helper(): return 42\n")
+    (package / "__main__.py").write_text("""import sys
+from .helper import ar_helper
+assert __spec__.name == "ar_pkg.__main__"
+assert __package__ == "ar_pkg"
+assert sys.argv[1:] == ["arg"]
+print("RESULT", ar_helper())
+""")
+    for name, args, suffix in (
+        ("direct", [sys.executable, str(direct), "arg"], "ar_direct"),
+        ("module", [sys.executable, "-m", "ar_pkg", "arg"], "ar_helper"),
+    ):
+        plain = run(args, cwd)
+        output = run([uftrace, "record", "--no-pager", "-d", name] + args,
+                     cwd)
+        assert plain.strip() == output.strip() == "RESULT 42", output
+        report = run([uftrace, "report", "--no-pager", "-d", name], cwd)
+        assert any(line.split()[-2] == "1" and
+                   line.split()[-1].endswith(suffix)
+                   for line in report.splitlines() if len(line.split()) > 2), report
+    print("PASS python_command (script and package module)")
+
+
 CASES = {
     "duplicate_symbols": duplicate_symbols,
     "fork_growth": fork_growth,
     "write_failure": write_failure,
+    "python_command": python_command,
 }
 
 
