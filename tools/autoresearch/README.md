@@ -160,8 +160,38 @@ Timing is diagnostic, not a correctness gate; it includes process
 startup and trace recording. The benchmark is excluded from the default
 suite. Use `--case NAME` to select individual tests.
 
-Spawned interpreter tracing and logical asyncio task attribution remain
-open; this suite is not a production certification.
+Logical asyncio task attribution remains open; this suite is not a
+production certification.
+
+## Spawn regression comparison
+
+`spawn_cases.py` checks that CPython multiprocessing spawn workers and
+grandchildren produce Python records on distinct TIDs, even if the
+application changes cwd or PYTHONPATH. It also exercises module entry
+points, concurrent symbol/debug table growth (7,500 unique functions),
+and normal and fatal process termination.
+
+Build and install the Phase 3 baseline
+(`d3e084ddca2bac9cba4b65be4878067387ba1328`) and the candidate into
+separate prefixes, as above. Then run:
+
+```bash
+python3 tools/autoresearch/spawn_cases.py \
+    --before /path/to/before/bin/uftrace \
+    --after /path/to/after/bin/uftrace \
+    --out ../spawn-results
+```
+
+A baseline failure does not fail the comparison; a candidate failure
+does. Use `--uftrace PATH` for a single build and `--case NAME` to select
+a workload. The default temporary directories are removed unless
+`--out` is supplied.
+
+The spawn bootstrap wraps CPython's multiprocessing launch helper,
+preserving the executable and interpreter arguments and prepending
+tracing initialization to its standard -c command. This does not
+instrument arbitrary Python subprocesses or forkserver workers.
+The original fixed evaluator remains unchanged.
 
 ## Expansion plan
 
