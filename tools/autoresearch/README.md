@@ -89,6 +89,55 @@ larger stress workloads, fault injection, raw logs and before/after
 measurements. The C smoke test above is useful for wider regressions but
 is not part of the Python acceptance gate.
 
+## Trace the parallel test runner itself
+
+A more realistic integration workload traces the original `runtest.py`,
+including its Manager server, eight Pool workers, result callbacks, and
+nested uftrace invocations. It runs nine existing native C cases once
+with GCC, `-pg`, and `-O0` rather than the full compiler matrix:
+
+```bash
+python3 tools/autoresearch/runtest_cases.py --repo . \
+    --out /tmp/runtest-trace
+```
+
+The script copies the unmodified runner and selected fixtures into separate
+working directories and checks the untraced and traced test results,
+report/replay decoding, worker TIDs and exact test function call counts.
+Both runs must pass all nine tests. A mismatch is a failure even when
+runtest.py returns zero. Raw logs, trace files and result.json are kept
+in the output directory. Use `--workers` to change the worker count, or
+`--objdir` for a different compatible build directory.
+
+The native mode needs a working multiprocessing Manager socket. In a
+restricted environment, use the explicit diagnostic alternative:
+
+```bash
+python3 tools/autoresearch/runtest_cases.py --repo . \
+    --pool-only --start-method fork --out /tmp/runtest-fork
+python3 tools/autoresearch/runtest_cases.py --repo . \
+    --pool-only --start-method spawn --out /tmp/runtest-spawn
+```
+
+The alternative uses the same nine `runtest.run_single_case()` calls
+in a real eight-worker Pool, but does not exercise the Manager or its
+result callbacks. Native mode never silently falls back to pool-only.
+
+On the Phase 3 and Phase 5 builds, the diagnostic untraced workloads
+passed 9/9, but the traced workloads passed 5/9. The forkexec, vforkexec,
+thread_exec and posix_spawn tests produced extra startup calls in the
+nested trace. Phase 5 recovered all eight spawn worker traces and nine
+test calls, compared with none on Phase 3. The native Manager workflow
+could not be validated in that environment because socket creation was
+denied even without tracing.
+
+Set `RUNTEST_TRACE=diagnostic` when running run_trial.sh or
+orchestrate.py to collect integration results without changing the
+original pilot acceptance decision. Set `RUNTEST_TRACE=1` to make the
+native integration workload an additional strict acceptance gate.
+Keep the strict gate opt-in until the nested tracing issue is resolved.
+Neither mode changes the original 111-check pilot score.
+
 ## Fixed evaluation contract
 
 - `eval.py`: Runs the same workload with normal Python and uftrace

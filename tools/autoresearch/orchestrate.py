@@ -15,7 +15,7 @@ import time
 KIT = Path(__file__).resolve().parent
 ALLOWED = ("python/uftrace.py", "python/trace-python.c")
 FIXED = ("program.md", "eval.py", "cases.json", "fixtures/workload.py",
-         "compare.py", "run_trial.sh", "orchestrate.py")
+         "compare.py", "run_trial.sh", "runtest_cases.py", "orchestrate.py")
 DEFAULT_AGENT = ["codex", "exec", "--sandbox", "workspace-write", "--ephemeral", "--json", "-"]
 MAX_SOURCE = 2 * 1024**2
 

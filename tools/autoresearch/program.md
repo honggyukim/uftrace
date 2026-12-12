@@ -51,6 +51,7 @@ For each iteration:
 4. Driver rebuilds/reinstalls locally and runs fixed evaluation:
    run_trial.sh REPO RUNS/trial-N 3
    Candidate must pass all tracked native Python tests with no skips or failures.
+   If RUNTEST_TRACE=1 is set, the parallel runner integration gate must also pass.
 5. Driver runs compare.py ACCEPTED/eval/result.json TRIAL/eval/result.json.
    KEEP only if at least one fixed check newly passes, none regress, and upstream
    tests pass. Re-run an accepted candidate independently if flaky.
