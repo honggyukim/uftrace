@@ -61,6 +61,34 @@ invocation and Git acceptance or rejection (see Fully unattended
 execution below). Prefer granting write access only to the research
 source and keeping the evaluator in a separate read-only location.
 
+## Native regression tests
+
+The regular uftrace test runner now covers the short Python regressions.
+Build uftrace with Python support and run these commands from the repository
+root:
+
+```bash
+make pytest
+cd tests
+./runtest.py -P -j1 -t 35 'multiprocessing'
+./runtest.py -j1 -p -O0 -c gcc 'thread|fork|spawn|daemon'
+```
+
+The Python suite includes fork and nested spawn, module invocation, child
+and parent termination, shared symbol table growth, threading, asyncio,
+exceptions, filters, source locations, encoding, script namespaces and
+failed symbol/debug file writes.
+The trial driver requires all tracked Python tests to pass, including the
+original 12. It checks the printed count because the native runner can
+exit successfully even when a test fails. Set `TEST_JOBS` to enable parallel
+test execution; the default is one worker.
+
+The fixed pilot workload and score remain unchanged for historical
+comparison. The standalone comparison scripts also remain available for
+larger stress workloads, fault injection, raw logs and before/after
+measurements. The C smoke test above is useful for wider regressions but
+is not part of the Python acceptance gate.
+
 ## Fixed evaluation contract
 
 - `eval.py`: Runs the same workload with normal Python and uftrace
@@ -277,8 +305,8 @@ run-dir/
   commits and logs remain in their own checkouts. The runner does not
   reset source work or force-push.
 - Fixed program and evaluation files are hashed before and after each
-  stage. Every candidate must pass the pinned set of 12 upstream
-  Python tests. Acceptance is determined by the score and individual
+  stage. Every candidate must pass all tracked native
+  Python tests on the baseline, including the original 12. Acceptance is determined by the score and individual
   check regressions, not by the agent's claimed result.
 - A nonzero model CLI exit status stops the run, avoiding repeated
   attempts after authentication or quota expires. Build and test

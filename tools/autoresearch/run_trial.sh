@@ -13,8 +13,23 @@ git -C "$REPO" rev-parse HEAD > "$OUT/commit.txt"
 cd "$REPO"
 timeout 300 make -j"${JOBS:-4}" > "$OUT/build.log" 2>&1
 timeout 120 make install > "$OUT/install.log" 2>&1
-timeout 180 make pytest > "$OUT/pytest.log" 2>&1 || { echo "upstream Python suite failed; inspect $OUT/pytest.log" >&2; exit 3; }
-# Upstream runner may return zero for skipped or missing tests. Require all 12.
-grep -Eq '^total[[:space:]]+12[[:space:]]+Tests executed \(success: 100\.00%\)' "$OUT/pytest.log" || { echo "Unexpected Python test total or score" >&2; exit 3; }
-grep -Eq '^[[:space:]]*OK:[[:space:]]+12[[:space:]]+Test succeeded[[:space:]]*$' "$OUT/pytest.log" || { echo "Python test pass count not 12" >&2; exit 3; }
+# Count the tracked native Python tests on this baseline. The agent cannot
+# edit test files, and the original 12 must still be present.
+TEST_COUNT="$(git ls-files 'tests/p[0-9][0-9][0-9]_*.py' | wc -l)"
+test "$TEST_COUNT" -ge 12 || { echo "Missing Python tests" >&2; exit 3; }
+for n in {001..012}; do
+    test "$(git ls-files "tests/p${n}_*.py" | wc -l)" -eq 1 || {
+        echo "Missing original Python test $n" >&2; exit 3;
+    }
+done
+timeout 180 make -j"${TEST_JOBS:-1}" pytest TESTARG="-t 35 -l off" > "$OUT/pytest.log" 2>&1 || {
+    echo "Native Python suite failed; inspect $OUT/pytest.log" >&2; exit 3;
+}
+# The runner may return zero for skips, missing tests or mismatches.
+grep -Eq "^total[[:space:]]+$TEST_COUNT[[:space:]]+Tests executed \(success: 100\.00%\)" "$OUT/pytest.log" || {
+    echo "Unexpected Python test total or score" >&2; exit 3;
+}
+grep -Eq "^[[:space:]]*OK:[[:space:]]+$TEST_COUNT[[:space:]]+Test succeeded[[:space:]]*$" "$OUT/pytest.log" || {
+    echo "Python test pass count is not $TEST_COUNT" >&2; exit 3;
+}
 python3 "$KIT/eval.py" --uftrace "$REPO/_install/bin/uftrace" --repo "$REPO" --out "$OUT/eval" --repeat "$REPEAT"
