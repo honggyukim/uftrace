@@ -29,9 +29,7 @@ import uftrace_python
 # when program exits, but os._exit() terminates the program immediately so there
 # is no chance to write symbol and debug files at the destructor.
 # The os._exit() is hooked here to prevent this problem.
-def os_exit(n):
-    uftrace_python.exit(n)
-os._exit = os_exit
+os._exit = uftrace_python.exit
 
 new_globals = globals()
 new_globals["__file__"] = pathname
