@@ -663,7 +663,7 @@ class TestBase:
             if ret == 2:
                 return TestBase.TEST_ABNORMAL_EXIT, ''
             if diff:
-                compiler = self.supported_lang[self.lang]['cc']
+                compiler = self.supported_lang.get(self.lang, {}).get('cc', self.lang)
                 dif = "%s: %s %s returns %d\n" % (name, compiler, cflags, ret)
             return TestBase.TEST_NONZERO_RETURN, dif
 
@@ -692,7 +692,7 @@ class TestBase:
                 f.write(result_tested + '\n')
                 f.close()
 
-                compiler = self.supported_lang[self.lang]['cc']
+                compiler = self.supported_lang.get(self.lang, {}).get('cc', self.lang)
                 dif = "%s: diff result of %s %s\n" % (name, compiler, cflags)
                 try:
                     p = sp.Popen(['colordiff', '-U1', 'expect', 'result'], stdout=sp.PIPE)
