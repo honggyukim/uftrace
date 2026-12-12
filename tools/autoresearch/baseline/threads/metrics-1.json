@@ -1,0 +1,17 @@
+{
+  "rc": 0,
+  "report_rc": 0,
+  "replay_rc": 0,
+  "counts": {
+    "ar_thread": 1
+  },
+  "plain_seconds": 0.06422554199991737,
+  "record_seconds": 0.26456435400007194,
+  "trace_bytes": 5534615,
+  "checks": {
+    "threads/1/runtime": true,
+    "threads/1/decode": true,
+    "threads/1/count/ar_worker": false,
+    "threads/1/count/ar_leaf": false
+  }
+}

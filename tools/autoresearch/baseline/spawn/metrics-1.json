@@ -1,0 +1,17 @@
+{
+  "rc": 1,
+  "report_rc": 0,
+  "replay_rc": 0,
+  "counts": {
+    "ar_multiprocess": 1
+  },
+  "plain_seconds": 0.16447048899999572,
+  "record_seconds": 0.31479962699995667,
+  "trace_bytes": 5693306,
+  "checks": {
+    "spawn/1/runtime": false,
+    "spawn/1/decode": false,
+    "spawn/1/count/ar_child": false,
+    "spawn/1/count/ar_leaf": false
+  }
+}
