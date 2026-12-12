@@ -23,6 +23,7 @@
 #include "utils/arch.h"
 #include "utils/filter.h"
 #include "utils/list.h"
+#include "utils/python-symtab.h"
 #include "utils/rbtree.h"
 #include "utils/shmem.h"
 #include "utils/symbol.h"
@@ -51,14 +52,12 @@ static int main_dir_len;
 /* initial size of the symbol table and unit size for increment */
 #define UFTRACE_PYTHON_SYMTAB_SIZE (1 * 1024 * 1024)
 
-/* size of the symbol table header (including the padding) */
-#define UFTRACE_PYTHON_SYMTAB_HDRSZ (48)
+/* name of the shared memory region for the symbol table */
+static char uftrace_shmem_name[UFTRACE_PYTHON_SHMEM_NAME_LEN];
+static pid_t symtab_owner;
 
-/* name of the shared memory region for symbol table: /uftrace-python-PID */
-static char uftrace_shmem_name[32];
-
-/* name of the shared memory region for debug info : /uftrace-python-dbg-PID */
-static char uftrace_shmem_dbg_name[32];
+/* name of the shared memory region for debug info */
+static char uftrace_shmem_dbg_name[UFTRACE_PYTHON_SHMEM_NAME_LEN];
 
 /* file descriptor of the symbol table in a shared memory */
 static int uftrace_shmem_fd;
@@ -77,25 +76,6 @@ static bool skip_first_frame;
 
 /* whether it should collect srcline info */
 static bool need_dbg_info = true;
-
-/*
- * Symbol table header in a shared memory.
- *
- * The count and offset are published together after writing an entry.
- * A process-shared file lock protects updates and resizing.  The header
- * also has padding before the actual data, which is converted to comments
- * when writing the table to a file.
- *
- * The rest area in the shared memory is the content of the symbol file.
- */
-union uftrace_python_symtab {
-	uint64_t val; /* publish count and offset together */
-	struct {
-		uint32_t count; /* number of symbols */
-		uint32_t offset; /* next position to write */
-	};
-	char padding[UFTRACE_PYTHON_SYMTAB_HDRSZ];
-};
 
 /* maintain a symbol table for .sym file */
 static union uftrace_python_symtab *symtab;
@@ -228,7 +208,9 @@ static void find_libmcount_funcs(void)
 
 static void init_symtab(void)
 {
-	snprintf(uftrace_shmem_name, sizeof(uftrace_shmem_name), "/uftrace-python-%d", getpid());
+	symtab_owner = getpid();
+	python_shmem_name(uftrace_shmem_name, sizeof(uftrace_shmem_name),
+			  getenv("UFTRACE_PY_SHMEM_ID"), symtab_owner, false);
 
 	uftrace_shmem_fd = uftrace_shmem_open(uftrace_shmem_name, O_RDWR | O_CREAT | O_TRUNC,
 					      UFTRACE_SHMEM_PERMISSION_MODE);
@@ -370,14 +352,18 @@ static void write_symtab(const char *dirname)
 
 out:
 	munmap(symtab, uftrace_symtab_size);
+	symtab = NULL;
 	close(uftrace_shmem_fd);
-	uftrace_shmem_unlink(uftrace_shmem_name);
+	/* A forked child must not remove the recorder's recovery handle. */
+	if (getpid() == symtab_owner)
+		uftrace_shmem_unlink(uftrace_shmem_name);
 }
 
 static void init_dbginfo(void)
 {
-	snprintf(uftrace_shmem_dbg_name, sizeof(uftrace_shmem_dbg_name), "/uftrace-python-dbg-%d",
-		 getpid());
+	symtab_owner = getpid();
+	python_shmem_name(uftrace_shmem_dbg_name, sizeof(uftrace_shmem_dbg_name),
+			  getenv("UFTRACE_PY_SHMEM_ID"), getpid(), true);
 
 	uftrace_shmem_dbg_fd = uftrace_shmem_open(
 		uftrace_shmem_dbg_name, O_RDWR | O_CREAT | O_TRUNC, UFTRACE_SHMEM_PERMISSION_MODE);
@@ -461,8 +447,11 @@ static void write_dbginfo(const char *dirname)
 
 out:
 	munmap(dbg_info, uftrace_dbginfo_size);
+	dbg_info = NULL;
 	close(uftrace_shmem_dbg_fd);
-	uftrace_shmem_unlink(uftrace_shmem_dbg_name);
+	/* A forked child must not remove the recorder's recovery handle. */
+	if (getpid() == symtab_owner)
+		uftrace_shmem_unlink(uftrace_shmem_dbg_name);
 }
 
 static void init_filters(void)
@@ -1000,9 +989,10 @@ static void __attribute__((destructor)) uftrace_trace_python_finish(void)
 	if (dirname == NULL)
 		dirname = UFTRACE_DIR_NAME;
 
-	write_symtab(dirname);
+	if (symtab && symtab != MAP_FAILED)
+		write_symtab(dirname);
 
-	if (need_dbg_info)
+	if (dbg_info && dbg_info != MAP_FAILED)
 		write_dbginfo(dirname);
 
 	remove_filters();
