@@ -538,7 +538,8 @@ static bool apply_filters(const char *event, struct uftrace_python_symbol *sym, 
 	if (list_no_entry(filter, &filters, list))
 		filter = NULL;
 
-	if (filter_state.count_out > 0)
+	if (filter_state.count_out > 0 ||
+	    (filter && filter->mode == FILTER_MODE_OUT))
 		return true;
 
 	if (filter_mode == FILTER_MODE_IN) {
@@ -549,10 +550,6 @@ static bool apply_filters(const char *event, struct uftrace_python_symbol *sym, 
 			return false;
 
 		return true;
-	}
-	if (filter_mode == FILTER_MODE_OUT) {
-		if (filter && filter->mode == FILTER_MODE_OUT && !is_entry)
-			return true;
 	}
 	return false;
 }
