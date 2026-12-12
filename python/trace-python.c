@@ -700,14 +700,25 @@ static PyObject *get_trace_function(void)
 	return state->trace_func;
 }
 
-static bool is_string_type(PyObject *utf8)
+static const char *get_c_string(PyObject *utf8, PyObject **encoded)
 {
-	return PyUnicode_Check(utf8);
-}
+	const char *str;
 
-static char *get_c_string(PyObject *utf8)
-{
-	return (char *)PyUnicode_AsUTF8(utf8);
+	if (!utf8 || !PyUnicode_Check(utf8))
+		return NULL;
+
+	str = PyUnicode_AsUTF8(utf8);
+	if (str)
+		return str;
+
+	/* Filesystem paths and dynamically generated names may contain surrogates. */
+	PyErr_Clear();
+	*encoded = PyUnicode_AsEncodedString(utf8, "utf-8", "backslashreplace");
+	if (*encoded)
+		return PyBytes_AsString(*encoded);
+
+	PyErr_Clear();
+	return NULL;
 }
 
 /* the name should be 'PyInit_' + <module name> */
@@ -764,14 +775,9 @@ static PyObject *get_trace_function(void)
 	return uftrace_func;
 }
 
-static bool is_string_type(PyObject *str)
+static const char *get_c_string(PyObject *str, PyObject **encoded)
 {
-	return PyString_Check(str);
-}
-
-static char *get_c_string(PyObject *str)
-{
-	return (char *)PyString_AsString(str);
+	return str && PyString_Check(str) ? PyString_AsString(str) : NULL;
 }
 
 #endif /* HAVE_LIBPYTHON2 */
@@ -779,6 +785,8 @@ static char *get_c_string(PyObject *str)
 static char *get_python_funcname(PyObject *frame, PyObject *code, bool *is_main)
 {
 	PyObject *name, *global;
+	PyObject *encoded_name = NULL, *encoded_mod = NULL;
+	const char *name_str, *mod_str;
 	char *func_name = NULL;
 
 	*is_main = false;
@@ -788,16 +796,20 @@ static char *get_python_funcname(PyObject *frame, PyObject *code, bool *is_main)
 	else
 		name = PyObject_GetAttrString(code, "co_name");
 
+	name_str = get_c_string(name, &encoded_name);
+	if (!name_str) {
+		PyErr_Clear();
+		name_str = "<unknown>";
+	}
+
 	/* prepend module name if available */
 	global = PyObject_GetAttrString(frame, "f_globals");
-	if (global && name) {
+	if (global) {
 		PyObject *mod = PyDict_GetItemString(global, "__name__");
-		char *name_str = get_c_string(name);
 
 		/* 'mod' is a borrowed reference */
-		if (mod && is_string_type(mod)) {
-			char *mod_str = get_c_string(mod);
-
+		mod_str = get_c_string(mod, &encoded_mod);
+		if (mod_str) {
 			/* skip __main__. prefix for functions in the main module */
 			if (!strcmp(mod_str, "__main__"))
 				*is_main = true;
@@ -806,10 +818,14 @@ static char *get_python_funcname(PyObject *frame, PyObject *code, bool *is_main)
 		}
 		Py_DECREF(global);
 	}
+	else
+		PyErr_Clear();
 
-	if (func_name == NULL && name)
-		func_name = strdup(get_c_string(name));
+	if (func_name == NULL)
+		func_name = xstrdup(name_str);
 
+	Py_XDECREF(encoded_mod);
+	Py_XDECREF(encoded_name);
 	Py_XDECREF(name);
 	return func_name;
 }
@@ -817,7 +833,9 @@ static char *get_python_funcname(PyObject *frame, PyObject *code, bool *is_main)
 static char *get_c_funcname(PyObject *frame, PyObject *code)
 {
 	PyObject *name, *mod;
+	PyObject *encoded_name = NULL, *encoded_mod = NULL;
 	PyCFunctionObject *cfunc;
+	const char *name_str, *mod_str;
 	char *func_name = NULL;
 
 	if (!PyCFunction_Check(code))
@@ -830,16 +848,24 @@ static char *get_c_funcname(PyObject *frame, PyObject *code)
 	else
 		name = PyObject_GetAttrString(code, "__name__");
 
+	name_str = get_c_string(name, &encoded_name);
+	if (!name_str) {
+		PyErr_Clear();
+		name_str = "<unknown>";
+	}
+
 	/* prepend module name if available */
 	mod = cfunc->m_module;
-
-	if (mod && is_string_type(mod))
-		xasprintf(&func_name, "%s.%s", get_c_string(mod), get_c_string(name));
-	else if (strchr(get_c_string(name), '.'))
-		func_name = xstrdup(get_c_string(name));
+	mod_str = get_c_string(mod, &encoded_mod);
+	if (mod_str)
+		xasprintf(&func_name, "%s.%s", mod_str, name_str);
+	else if (strchr(name_str, '.'))
+		func_name = xstrdup(name_str);
 	else
-		xasprintf(&func_name, "%s.%s", "builtins", get_c_string(name));
+		xasprintf(&func_name, "%s.%s", "builtins", name_str);
 
+	Py_XDECREF(encoded_mod);
+	Py_XDECREF(encoded_name);
 	Py_XDECREF(name);
 	return func_name;
 }
@@ -850,7 +876,7 @@ static struct uftrace_python_symbol *convert_function_addr(PyObject *frame, PyOb
 	struct rb_node *parent = NULL;
 	struct rb_node **p = &code_tree.rb_node;
 	struct uftrace_python_symbol *iter, *new_sym;
-	PyObject *code;
+	PyObject *code, *file_obj = NULL, *encoded_file = NULL;
 	const char *file_name = NULL;
 	char *func_name;
 	bool is_main = false;
@@ -871,11 +897,10 @@ static struct uftrace_python_symbol *convert_function_addr(PyObject *frame, PyOb
 	else
 		func_name = get_c_funcname(frame, code);
 
-	/* code is not used anymore */
-	Py_DECREF(code);
-
-	if (func_name == NULL)
+	if (func_name == NULL) {
+		Py_DECREF(code);
 		return NULL;
+	}
 
 	while (*p) {
 		parent = *p;
@@ -885,6 +910,7 @@ static struct uftrace_python_symbol *convert_function_addr(PyObject *frame, PyOb
 		cmp = strcmp(iter->name, func_name);
 		if (cmp == 0) {
 			free(func_name);
+			Py_DECREF(code);
 			return iter;
 		}
 		if (cmp < 0)
@@ -894,14 +920,14 @@ static struct uftrace_python_symbol *convert_function_addr(PyObject *frame, PyOb
 	}
 
 	if (main_dir && PyObject_HasAttrString(code, "co_filename")) {
-		PyObject *obj;
-
-		obj = PyObject_GetAttrString(code, "co_filename");
-		file_name = get_c_string(obj);
-		Py_DECREF(obj);
+		file_obj = PyObject_GetAttrString(code, "co_filename");
+		file_name = get_c_string(file_obj, &encoded_file);
+		if (!file_name)
+			PyErr_Clear();
 
 		/* check if this function is from the same directory as the main script */
-		if (!strncmp(file_name, main_dir, main_dir_len) && file_name[main_dir_len] == '/')
+		if (file_name && !strncmp(file_name, main_dir, main_dir_len) &&
+		    file_name[main_dir_len] == '/')
 			is_main = true;
 	}
 
@@ -919,14 +945,20 @@ static struct uftrace_python_symbol *convert_function_addr(PyObject *frame, PyOb
 				file_name = main_file;
 
 			obj = PyObject_GetAttrString(code, "co_firstlineno");
-			line = PyLong_AsLong(obj);
-			Py_DECREF(obj);
-
-			update_dbg_info(func_name, new_sym->addr, file_name, line);
+			if (obj) {
+				line = PyLong_AsLong(obj);
+				Py_DECREF(obj);
+				if (!PyErr_Occurred())
+					update_dbg_info(func_name, new_sym->addr, file_name, line);
+			}
+			PyErr_Clear();
 		}
 	}
 
-	/* keep the refcount of the code object to keep it alive */
+	/* The borrowed strings above must outlive their last use. */
+	Py_XDECREF(encoded_file);
+	Py_XDECREF(file_obj);
+	Py_DECREF(code);
 
 	rb_link_node(&new_sym->node, parent, p);
 	rb_insert_color(&new_sym->node, &code_tree);
