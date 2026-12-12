@@ -207,29 +207,63 @@ static void find_libmcount_funcs(void)
 	fclose(fp);
 }
 
+static union uftrace_python_symtab *open_python_table(const char *name, int *fd,
+						     unsigned int *size)
+{
+	bool owner = getpid() == symtab_owner;
+	int flags = O_RDWR;
+	struct stat st;
+	union uftrace_python_symtab *table;
+
+	if (owner)
+		flags |= O_CREAT | O_TRUNC;
+
+	*fd = uftrace_shmem_open(name, flags, UFTRACE_SHMEM_PERMISSION_MODE);
+	if (*fd < 0)
+		goto fail;
+
+	if (owner) {
+		if (ftruncate(*fd, UFTRACE_PYTHON_SYMTAB_SIZE) < 0)
+			goto fail_close;
+	}
+	else {
+		if (fstat(*fd, &st) < 0)
+			goto fail_close;
+		if (st.st_size < UFTRACE_PYTHON_SYMTAB_SIZE) {
+			errno = EINVAL;
+			goto fail_close;
+		}
+	}
+
+	/* A child can attach after the table has grown; resize on demand. */
+	*size = UFTRACE_PYTHON_SYMTAB_SIZE;
+	table = mmap(NULL, *size, PROT_READ | PROT_WRITE, MAP_SHARED, *fd, 0);
+	if (table == MAP_FAILED)
+		goto fail_close;
+
+	if (owner) {
+		table->count = 0;
+		table->offset = UFTRACE_PYTHON_SYMTAB_HDRSZ;
+	}
+	return table;
+
+fail_close:
+	close(*fd);
+	*fd = -1;
+fail:
+	pr_warn("failed to open Python shared table %s: %m\n", name);
+	return NULL;
+}
+
 static void init_symtab(void)
 {
-	symtab_owner = getpid();
+	const char *owner = getenv("UFTRACE_PY_SHMEM_PID");
+
+	symtab_owner = owner ? atoi(owner) : getpid();
 	python_shmem_name(uftrace_shmem_name, sizeof(uftrace_shmem_name),
 			  getenv("UFTRACE_PY_SHMEM_ID"), symtab_owner, false);
-
-	uftrace_shmem_fd = uftrace_shmem_open(uftrace_shmem_name, O_RDWR | O_CREAT | O_TRUNC,
-					      UFTRACE_SHMEM_PERMISSION_MODE);
-	if (uftrace_shmem_fd < 0)
-		pr_err("failed to open shared memory for %s", uftrace_shmem_name);
-
-	if (ftruncate(uftrace_shmem_fd, UFTRACE_PYTHON_SYMTAB_SIZE) < 0)
-		pr_err("failed to allocate the shared memory for %s", uftrace_shmem_name);
-
-	symtab = mmap(NULL, UFTRACE_PYTHON_SYMTAB_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED,
-		      uftrace_shmem_fd, 0);
-	if (symtab == MAP_FAILED)
-		pr_err("failed to mmap shared memory for %s", uftrace_shmem_name);
-
-	symtab->count = 0;
-	symtab->offset = UFTRACE_PYTHON_SYMTAB_HDRSZ; /* reserve some area for the header */
-
-	uftrace_symtab_size = UFTRACE_PYTHON_SYMTAB_SIZE;
+	symtab = open_python_table(uftrace_shmem_name, &uftrace_shmem_fd,
+				    &uftrace_symtab_size);
 }
 
 /*
@@ -312,6 +346,9 @@ static void write_symtab(const char *dirname)
 	void *buf;
 	unsigned len;
 
+	if (getpid() != symtab_owner)
+		goto out;
+
 	lock_table(uftrace_shmem_fd, F_WRLCK);
 	symtab = resize_table(symtab, &uftrace_symtab_size, uftrace_shmem_fd,
 			      symtab->offset);
@@ -355,34 +392,21 @@ out:
 	munmap(symtab, uftrace_symtab_size);
 	symtab = NULL;
 	close(uftrace_shmem_fd);
-	/* A forked child must not remove the recorder's recovery handle. */
-	if (getpid() == symtab_owner)
+	/* The recorder owns the table until the session ends. */
+	if (getpid() == symtab_owner && !getenv("UFTRACE_PY_SHMEM_ID"))
 		uftrace_shmem_unlink(uftrace_shmem_name);
 }
 
 static void init_dbginfo(void)
 {
-	symtab_owner = getpid();
+	if (!symtab_owner)
+		symtab_owner = getpid();
+
 	python_shmem_name(uftrace_shmem_dbg_name, sizeof(uftrace_shmem_dbg_name),
-			  getenv("UFTRACE_PY_SHMEM_ID"), getpid(), true);
-
-	uftrace_shmem_dbg_fd = uftrace_shmem_open(
-		uftrace_shmem_dbg_name, O_RDWR | O_CREAT | O_TRUNC, UFTRACE_SHMEM_PERMISSION_MODE);
-	if (uftrace_shmem_dbg_fd < 0)
-		pr_err("failed to open shared memory for %s", uftrace_shmem_dbg_name);
-
-	if (ftruncate(uftrace_shmem_dbg_fd, UFTRACE_PYTHON_SYMTAB_SIZE) < 0)
-		pr_err("failed to allocate the shared memory for %s", uftrace_shmem_dbg_name);
-
-	dbg_info = mmap(NULL, UFTRACE_PYTHON_SYMTAB_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED,
-			uftrace_shmem_dbg_fd, 0);
-	if (dbg_info == MAP_FAILED)
-		pr_err("failed to mmap shared memory for %s", uftrace_shmem_dbg_name);
-
-	dbg_info->count = 0;
-	dbg_info->offset = UFTRACE_PYTHON_SYMTAB_HDRSZ; /* reserve some area for the header */
-
-	uftrace_dbginfo_size = UFTRACE_PYTHON_SYMTAB_SIZE;
+			  getenv("UFTRACE_PY_SHMEM_ID"), symtab_owner, true);
+	dbg_info = open_python_table(uftrace_shmem_dbg_name, &uftrace_shmem_dbg_fd,
+				      &uftrace_dbginfo_size);
+	need_dbg_info = dbg_info != NULL;
 }
 
 static void update_dbg_info(const char *name, uint64_t addr, const char *file, int line)
@@ -411,6 +435,9 @@ static void write_dbginfo(const char *dirname)
 	FILE *fp;
 	void *buf;
 	unsigned len = 0;
+
+	if (getpid() != symtab_owner)
+		goto out;
 
 	lock_table(uftrace_shmem_dbg_fd, F_WRLCK);
 	dbg_info = resize_table(dbg_info, &uftrace_dbginfo_size, uftrace_shmem_dbg_fd,
@@ -450,8 +477,8 @@ out:
 	munmap(dbg_info, uftrace_dbginfo_size);
 	dbg_info = NULL;
 	close(uftrace_shmem_dbg_fd);
-	/* A forked child must not remove the recorder's recovery handle. */
-	if (getpid() == symtab_owner)
+	/* The recorder owns the table until the session ends. */
+	if (getpid() == symtab_owner && !getenv("UFTRACE_PY_SHMEM_ID"))
 		uftrace_shmem_unlink(uftrace_shmem_dbg_name);
 }
 
@@ -636,6 +663,8 @@ static void init_uftrace(void)
 	}
 
 	init_symtab();
+	if (!symtab)
+		return;
 	if (need_dbg_info)
 		init_dbginfo();
 
@@ -1057,11 +1086,21 @@ static PyObject *uftrace_trace_python(PyObject *self, PyObject *args)
 	if (!PyArg_ParseTuple(args, "OsO", &frame, &event, &args_tuple))
 		Py_RETURN_NONE;
 
-	if (first_frame == NULL)
-		first_frame = frame;
-	/* skip the first frame: builtins.exec() */
-	if (skip_first_frame && frame == first_frame)
+	if (!symtab || !cygprof_enter || !cygprof_exit)
 		Py_RETURN_NONE;
+
+	if (skip_first_frame) {
+		if (first_frame == NULL)
+			first_frame = frame;
+		/* Skip the frame in which the hook was installed. */
+		if (frame == first_frame) {
+			if (!strcmp(event, "return")) {
+				skip_first_frame = false;
+				first_frame = NULL;
+			}
+			Py_RETURN_NONE;
+		}
+	}
 
 	is_entry = !strcmp(event, "call") || !strcmp(event, "c_call");
 	is_pyfunc = !strcmp(event, "call") || !strcmp(event, "return");
