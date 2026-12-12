@@ -11,11 +11,13 @@
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 
+#include <errno.h>
 #include <fcntl.h>
 #include <fnmatch.h>
 #include <regex.h>
 #include <stdint.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 
 #include "uftrace.h"
 #include "utils/arch.h"
@@ -79,15 +81,15 @@ static bool need_dbg_info = true;
 /*
  * Symbol table header in a shared memory.
  *
- * It consists of count and offset, but they are combined into a val for
- * atomic update in case of multi-processing.  It also has some padding
- * before the actual data, and it will be converted to comments when it
- * writes the symtab to a file.
+ * The count and offset are published together after writing an entry.
+ * A process-shared file lock protects updates and resizing.  The header
+ * also has padding before the actual data, which is converted to comments
+ * when writing the table to a file.
  *
  * The rest area in the shared memory is the content of the symbol file.
  */
 union uftrace_python_symtab {
-	uint64_t val; /* for atomic update */
+	uint64_t val; /* publish count and offset together */
 	struct {
 		uint32_t count; /* number of symbols */
 		uint32_t offset; /* next position to write */
@@ -247,59 +249,90 @@ static void init_symtab(void)
 	uftrace_symtab_size = UFTRACE_PYTHON_SYMTAB_SIZE;
 }
 
+/*
+ * POSIX record locks are owned by the process, unlike flock() locks
+ * inherited through fork().  Within a process the Python GIL serializes
+ * profile calls.
+ */
+static void lock_table(int fd, short type)
+{
+	struct flock lock = {
+		.l_type = type,
+		.l_whence = SEEK_SET,
+	};
+
+	while (fcntl(fd, F_SETLKW, &lock) < 0) {
+		if (errno != EINTR)
+			pr_err("failed to lock Python symbol table: %m");
+	}
+}
+
+/* The caller holds the file lock.  Never shrink a mapping grown by a child. */
+static union uftrace_python_symtab *resize_table(union uftrace_python_symtab *table,
+						unsigned int *size, int fd, uint64_t needed)
+{
+	struct stat st;
+	uint64_t new_size;
+	void *data;
+
+	if (needed <= *size)
+		return table;
+	if (needed > UINT32_MAX)
+		pr_err("Python symbol table is too large");
+	if (fstat(fd, &st) < 0)
+		pr_err("failed to get Python shared memory size: %m");
+
+	new_size = st.st_size;
+	if (new_size < needed) {
+		new_size = ALIGN(needed, UFTRACE_PYTHON_SYMTAB_SIZE);
+		if (new_size > UINT32_MAX)
+			new_size = needed;
+		if (ftruncate(fd, new_size) < 0)
+			pr_err("failed to resize Python shared memory: %m");
+	}
+
+	data = mremap(table, *size, new_size, MREMAP_MAYMOVE);
+	if (data == MAP_FAILED)
+		pr_err("failed to remap Python shared memory: %m");
+
+	*size = new_size;
+	return data;
+}
+
 static uint32_t get_new_sym_addr(const char *name, bool is_libcall)
 {
-	union uftrace_python_symtab old_hdr, new_hdr, tmp_hdr;
-	char *data = (void *)symtab;
-	int entry_size = strlen(name) + 20; /* addr(16) + spaces(2) + type(1) + newline(1) */
+	union uftrace_python_symtab hdr;
+	char *buf;
+	int len;
+	uint64_t end;
 
-	old_hdr.val = symtab->val;
+	lock_table(uftrace_shmem_fd, F_WRLCK);
+	hdr.val = symtab->val;
+	hdr.count++;
+	len = xasprintf(&buf, "%016x %c %s\n", hdr.count, is_libcall ? 'P' : 'T', name);
+	end = (uint64_t)hdr.offset + len;
+	symtab = resize_table(symtab, &uftrace_symtab_size, uftrace_shmem_fd, end);
 
-	/* this loop is needed to handle concurrent updates for multi-processing */
-	while (true) {
-		new_hdr.count = old_hdr.count + 1;
-		new_hdr.offset = old_hdr.offset + entry_size;
-
-		/* atomic update of header (count + offset) */
-		tmp_hdr.val = __sync_val_compare_and_swap(&symtab->val, old_hdr.val, new_hdr.val);
-		if (tmp_hdr.val == old_hdr.val)
-			break;
-
-		old_hdr.val = tmp_hdr.val;
-	}
-
-	if (new_hdr.offset >= uftrace_symtab_size) {
-		unsigned new_symtab_size = uftrace_symtab_size + UFTRACE_PYTHON_SYMTAB_SIZE;
-
-		pr_dbg("try to increase the shared memory for %s (new size=%uMB)\n",
-		       uftrace_shmem_name, new_symtab_size / (1024 * 1024));
-
-		/* increase the file size */
-		if (ftruncate(uftrace_shmem_fd, new_symtab_size) < 0)
-			pr_err("failed to resize the shared memory for %s", uftrace_shmem_name);
-
-		/* remap the symbol table, this might result in a new address  */
-		data = mremap(symtab, uftrace_symtab_size, new_symtab_size, MREMAP_MAYMOVE);
-		if (data == MAP_FAILED)
-			pr_err("failed to mmap shared memory for %s", uftrace_shmem_name);
-
-		/* update the address and size of the symbol table */
-		symtab = (void *)data;
-		uftrace_symtab_size = new_symtab_size;
-	}
-
-	/* add the symbol table contents (in the old format) */
-	snprintf(data + old_hdr.offset, entry_size + 1, "%016x %c %s\n", new_hdr.count,
-		 is_libcall ? 'P' : 'T', name);
-	return new_hdr.count;
+	/* Copy only the reserved bytes, not the terminating NUL. */
+	memcpy((char *)symtab + hdr.offset, buf, len);
+	hdr.offset = end;
+	__atomic_store_n(&symtab->val, hdr.val, __ATOMIC_RELEASE);
+	lock_table(uftrace_shmem_fd, F_UNLCK);
+	free(buf);
+	return hdr.count;
 }
 
 static void write_symtab(const char *dirname)
 {
 	char *filename = NULL;
 	FILE *fp;
-	void *buf = (void *)symtab;
+	void *buf;
 	unsigned len;
+
+	lock_table(uftrace_shmem_fd, F_WRLCK);
+	symtab = resize_table(symtab, &uftrace_symtab_size, uftrace_shmem_fd,
+			      symtab->offset);
+	buf = symtab;
 
 	xasprintf(&filename, "%s/%s.sym", dirname, UFTRACE_PYTHON_SYMTAB_NAME);
 
@@ -307,7 +340,7 @@ static void write_symtab(const char *dirname)
 	free(filename);
 	if (fp == NULL) {
 		pr_warn("writing symbol table of python program failed: %m");
-		return;
+		goto out;
 	}
 
 	pr_dbg("writing the python symbol table (count=%u)\n", symtab->count);
@@ -324,20 +357,18 @@ static void write_symtab(const char *dirname)
 	buf += UFTRACE_PYTHON_SYMTAB_HDRSZ;
 	len = symtab->offset - UFTRACE_PYTHON_SYMTAB_HDRSZ;
 
-	while (len) {
-		int size = fwrite(buf, 1, len, fp);
-
-		if (size < 0)
-			pr_err("failed to write python symbol file");
-
-		len -= size;
-		buf += size;
+	if (fwrite(buf, 1, len, fp) != len || ferror(fp))
+		pr_warn("failed to write Python symbol file: %m\n");
+	else {
+		/* special symbol needed for the old symbol file format */
+		if (fprintf(fp, "%016x %c %s\n", symtab->count + 1, '?', "__sym_end") < 0)
+			pr_warn("failed to write Python symbol file: %m\n");
 	}
 
-	/* special symbol needed for the old symbol file format */
-	fprintf(fp, "%016x %c %s\n", symtab->count + 1, '?', "__sym_end");
-	fclose(fp);
+	if (fclose(fp) == EOF)
+		pr_warn("failed to close Python symbol file: %m\n");
 
+out:
 	munmap(symtab, uftrace_symtab_size);
 	close(uftrace_shmem_fd);
 	uftrace_shmem_unlink(uftrace_shmem_name);
@@ -369,48 +400,21 @@ static void init_dbginfo(void)
 
 static void update_dbg_info(const char *name, uint64_t addr, const char *file, int line)
 {
-	union uftrace_python_symtab old_hdr, new_hdr, tmp_hdr;
-	char *data = (void *)dbg_info;
-	char *buf = NULL;
-	int entry_size = xasprintf(&buf, "F: %" PRIx64 " %s\nL: %d %s\n", addr, name, line, file);
+	union uftrace_python_symtab hdr;
+	char *buf;
+	int len = xasprintf(&buf, "F: %" PRIx64 " %s\nL: %d %s\n", addr, name, line, file);
+	uint64_t end;
 
-	old_hdr.val = dbg_info->val;
+	lock_table(uftrace_shmem_dbg_fd, F_WRLCK);
+	hdr.val = dbg_info->val;
+	end = (uint64_t)hdr.offset + len;
+	dbg_info = resize_table(dbg_info, &uftrace_dbginfo_size, uftrace_shmem_dbg_fd, end);
 
-	/* this loop is needed to handle concurrent updates for multi-processing */
-	while (true) {
-		new_hdr.count = old_hdr.count + 1;
-		new_hdr.offset = old_hdr.offset + entry_size;
-
-		/* atomic update of header (count + offset) */
-		tmp_hdr.val = __sync_val_compare_and_swap(&dbg_info->val, old_hdr.val, new_hdr.val);
-		if (tmp_hdr.val == old_hdr.val)
-			break;
-
-		old_hdr.val = tmp_hdr.val;
-	}
-
-	if (new_hdr.offset >= uftrace_dbginfo_size) {
-		unsigned new_dbginfo_size = uftrace_dbginfo_size + UFTRACE_PYTHON_SYMTAB_SIZE;
-
-		pr_dbg("try to increase the shared memory for %s (new size=%uMB)\n",
-		       uftrace_shmem_dbg_name, new_dbginfo_size / (1024 * 1024));
-
-		/* increase the file size */
-		if (ftruncate(uftrace_shmem_dbg_fd, new_dbginfo_size) < 0)
-			pr_err("failed to resize the shared memory for %s", uftrace_shmem_dbg_name);
-
-		/* remap the debug info, this might result in a new address  */
-		data = mremap(dbg_info, uftrace_dbginfo_size, new_dbginfo_size, MREMAP_MAYMOVE);
-		if (data == MAP_FAILED)
-			pr_err("failed to mmap shared memory for %s", uftrace_shmem_dbg_name);
-
-		/* update the address and size of the debug info table */
-		dbg_info = (void *)data;
-		uftrace_dbginfo_size = new_dbginfo_size;
-	}
-
-	/* add the debug info file contents */
-	snprintf(data + old_hdr.offset, entry_size + 1, "%s", buf);
+	memcpy((char *)dbg_info + hdr.offset, buf, len);
+	hdr.count++;
+	hdr.offset = end;
+	__atomic_store_n(&dbg_info->val, hdr.val, __ATOMIC_RELEASE);
+	lock_table(uftrace_shmem_dbg_fd, F_UNLCK);
 	free(buf);
 }
 
@@ -418,8 +422,13 @@ static void write_dbginfo(const char *dirname)
 {
 	char *filename = NULL;
 	FILE *fp;
-	void *buf = (void *)dbg_info;
+	void *buf;
 	unsigned len = 0;
+
+	lock_table(uftrace_shmem_dbg_fd, F_WRLCK);
+	dbg_info = resize_table(dbg_info, &uftrace_dbginfo_size, uftrace_shmem_dbg_fd,
+			      dbg_info->offset);
+	buf = dbg_info;
 
 	xasprintf(&filename, "%s/%s.dbg", dirname, UFTRACE_PYTHON_SYMTAB_NAME);
 
@@ -427,7 +436,7 @@ static void write_dbginfo(const char *dirname)
 	free(filename);
 	if (fp == NULL) {
 		pr_warn("writing debug info of python program failed: %m");
-		return;
+		goto out;
 	}
 
 	pr_dbg("writing the python debug info (count=%u)\n", dbg_info->count);
@@ -444,18 +453,13 @@ static void write_dbginfo(const char *dirname)
 	buf += UFTRACE_PYTHON_SYMTAB_HDRSZ;
 	len = dbg_info->offset - UFTRACE_PYTHON_SYMTAB_HDRSZ;
 
-	while (len) {
-		int size = fwrite(buf, 1, len, fp);
+	if (fwrite(buf, 1, len, fp) != len || ferror(fp))
+		pr_warn("failed to write Python debug file: %m\n");
 
-		if (size < 0)
-			pr_err("failed to write python symbol file");
+	if (fclose(fp) == EOF)
+		pr_warn("failed to close Python debug file: %m\n");
 
-		len -= size;
-		buf += size;
-	}
-
-	fclose(fp);
-
+out:
 	munmap(dbg_info, uftrace_dbginfo_size);
 	close(uftrace_shmem_dbg_fd);
 	uftrace_shmem_unlink(uftrace_shmem_dbg_name);
