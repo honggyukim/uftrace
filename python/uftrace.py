@@ -1,5 +1,6 @@
 import os
 import sys
+import threading
 
 sys.argv = sys.argv[1:len(sys.argv)]
 
@@ -35,10 +36,15 @@ os._exit = os_exit
 
 new_globals = globals()
 new_globals["__file__"] = pathname
+# This is a script execution, not a module execution of the uftrace wrapper.
+# multiprocessing.spawn uses __spec__ to reconstruct the main module.
+new_globals["__spec__"] = None
+new_globals["__package__"] = None
+new_globals["__cached__"] = None
 sys.path.insert(0, os.path.dirname(pathname))
 
-code = open(sys.argv[0]).read()
-import threading
+with open(pathname, "rb") as source:
+    code = compile(source.read(), pathname, "exec")
 threading.setprofile(uftrace_python.trace)
 sys.setprofile(uftrace_python.trace)
 try:
