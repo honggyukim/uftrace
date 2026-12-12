@@ -14,6 +14,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <fnmatch.h>
+#include <pthread.h>
 #include <regex.h>
 #include <stdint.h>
 #include <sys/mman.h>
@@ -964,6 +965,83 @@ out:
 }
 
 /*
+ * Keep the entry symbol and decision until the matching return.  In
+ * particular, a function can change its module name while it is running.
+ */
+struct python_event {
+	struct uftrace_python_symbol *sym;
+	bool eligible;
+	bool traced;
+};
+
+struct python_event_stack {
+	struct python_event *events;
+	size_t depth;
+	size_t capacity;
+};
+
+static __thread struct python_event_stack *event_stack;
+static __thread bool event_stack_failed;
+static pthread_key_t event_stack_key;
+static pthread_once_t event_stack_once = PTHREAD_ONCE_INIT;
+static int event_stack_error;
+
+static void free_event_stack(void *data)
+{
+	struct python_event_stack *stack = data;
+
+	free(stack->events);
+	free(stack);
+	event_stack = NULL;
+}
+
+static void init_event_stack_key(void)
+{
+	event_stack_error = pthread_key_create(&event_stack_key, free_event_stack);
+	if (event_stack_error)
+		pr_warn("failed to create Python event stack key: %s\n",
+			strerror(event_stack_error));
+}
+
+static struct python_event_stack *get_event_stack(void)
+{
+	int ret;
+
+	if (event_stack || event_stack_failed)
+		return event_stack;
+
+	pthread_once(&event_stack_once, init_event_stack_key);
+	if (event_stack_error) {
+		event_stack_failed = true;
+		return NULL;
+	}
+
+	event_stack = xzalloc(sizeof(*event_stack));
+	ret = pthread_setspecific(event_stack_key, event_stack);
+	if (ret) {
+		pr_warn("failed to set Python event stack: %s\n", strerror(ret));
+		free_event_stack(event_stack);
+		event_stack_failed = true;
+		return NULL;
+	}
+	return event_stack;
+}
+
+static struct python_event *push_event(struct python_event_stack *stack)
+{
+	struct python_event *event;
+
+	if (stack->depth == stack->capacity) {
+		stack->capacity = stack->capacity ? stack->capacity * 2 : 32;
+		stack->events = xrealloc(stack->events,
+					 stack->capacity * sizeof(*stack->events));
+	}
+	event = &stack->events[stack->depth++];
+	*event = (struct python_event){};
+	return event;
+}
+
+/*
  * This is the actual trace function to be called for each python event.
  */
 static PyObject *uftrace_trace_python(PyObject *self, PyObject *args)
@@ -971,9 +1049,10 @@ static PyObject *uftrace_trace_python(PyObject *self, PyObject *args)
 	PyObject *frame, *args_tuple;
 	static PyObject *first_frame;
 	const char *event;
+	struct python_event_stack *stack;
+	struct python_event *entry;
 	struct uftrace_python_symbol *sym;
 	bool is_pyfunc, is_entry;
-	static __thread unsigned int profile_depth;
 
 	if (!PyArg_ParseTuple(args, "OsO", &frame, &event, &args_tuple))
 		Py_RETURN_NONE;
@@ -984,45 +1063,46 @@ static PyObject *uftrace_trace_python(PyObject *self, PyObject *args)
 	if (skip_first_frame && frame == first_frame)
 		Py_RETURN_NONE;
 
-	/*
-	 * A profile hook can be installed while Python frames are active
-	 * (e.g. threading._bootstrap_inner). Their returns have no matching
-	 * entry event. Ignore them before updating the filter state.
-	 */
 	is_entry = !strcmp(event, "call") || !strcmp(event, "c_call");
-	if (is_entry)
-		profile_depth++;
-	else if (profile_depth)
-		profile_depth--;
-	else
-		Py_RETURN_NONE;
-
 	is_pyfunc = !strcmp(event, "call") || !strcmp(event, "return");
-	sym = convert_function_addr(frame, args_tuple, is_pyfunc);
-	if (sym == NULL)
-		Py_RETURN_NONE;
 
-	if (filter_mode != FILTER_MODE_NONE && apply_filters(event, sym, is_pyfunc))
-		Py_RETURN_NONE;
+	if (is_entry) {
+		stack = get_event_stack();
+		if (!stack)
+			Py_RETURN_NONE;
 
-	if (!strcmp(event, "call") || !strcmp(event, "c_call")) {
-		if (can_trace(true, sym))
+		entry = push_event(stack);
+		sym = convert_function_addr(frame, args_tuple, is_pyfunc);
+		entry->sym = sym;
+		if (!sym)
+			Py_RETURN_NONE;
+
+		if (filter_mode != FILTER_MODE_NONE && apply_filters(event, sym, is_pyfunc))
+			Py_RETURN_NONE;
+
+		entry->eligible = true;
+		entry->traced = can_trace(true, sym);
+		if (entry->traced)
 			cygprof_enter(sym->addr, 0);
-		else
-			Py_RETURN_NONE;
 	}
-	else if (!strcmp(event, "return") || !strcmp(event, "c_return")) {
-		if (can_trace(false, sym))
-			cygprof_exit(0, 0);
-		else
+	else {
+		/* A hook installed in an active frame has no matching entry. */
+		stack = event_stack;
+		if (!stack || !stack->depth)
 			Py_RETURN_NONE;
-	}
-	else if (!strcmp(event, "c_exception")) {
-		/* C code exception doesn't generate c_return */
-		if (can_trace(false, sym))
-			cygprof_exit(0, 0);
-		else
+
+		entry = &stack->events[--stack->depth];
+		sym = entry->sym;
+		if (!sym)
 			Py_RETURN_NONE;
+
+		if (filter_mode != FILTER_MODE_NONE)
+			apply_filters(event, sym, is_pyfunc);
+
+		if (entry->eligible)
+			can_trace(false, sym);
+		if (entry->traced)
+			cygprof_exit(0, 0);
 	}
 
 	return get_trace_function();
