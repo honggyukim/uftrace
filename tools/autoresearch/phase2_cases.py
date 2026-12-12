@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 
-def run(command, cwd, timeout=30):
+def run(command, cwd, timeout=30, expected_rc=0):
     with subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, text=True, errors="replace",
                           start_new_session=True) as proc:
@@ -19,7 +19,7 @@ def run(command, cwd, timeout=30):
             os.killpg(proc.pid, signal.SIGKILL)
             proc.communicate()
             raise AssertionError(f"timed out: {command}")
-        if proc.returncode:
+        if proc.returncode != expected_rc:
             raise AssertionError(f"exit {proc.returncode}: {output}")
         return output
 
@@ -153,11 +153,59 @@ print("RESULT", ar_helper())
     print("PASS python_command (script and package module)")
 
 
+def killed_process(uftrace, cwd):
+    workload = script(cwd, """import os
+import signal
+
+def work(): return 42
+for _ in range(1000):
+    work()
+os.kill(os.getpid(), signal.SIGKILL)
+""")
+    output = run([uftrace, "record", "--no-pager", "-d", "trace", workload],
+                 cwd, expected_rc=2)
+    assert "child terminated by signal: 9" in output, output
+    assert (cwd / "trace/python.fake.sym").is_file(), "missing symbol file"
+    assert (cwd / "trace/python.fake.dbg").is_file(), "missing debug file"
+    report = run([uftrace, "report", "--no-pager", "-d", "trace"], cwd)
+    assert any(line.split()[-2:] == ["1000", "work"]
+               for line in report.splitlines()), report
+    replay = run([uftrace, "replay", "--no-pager", "--srcline",
+                  "-d", "trace"], cwd)
+    assert "work();" in replay and "workload.py:5" in replay, replay
+    # A child that exits normally must not unlink the parent's shared tables.
+    child_case = cwd / "with_child"
+    child_case.mkdir()
+    workload = script(child_case, """import os
+import signal
+
+pid = os.fork()
+if pid == 0:
+    def child_work(): return 7
+    child_work()
+    os._exit(0)
+assert os.waitpid(pid, 0)[1] == 0
+def parent_work(): return 42
+for _ in range(1000):
+    parent_work()
+os.kill(os.getpid(), signal.SIGKILL)
+""")
+    run([uftrace, "record", "--no-pager", "-d", "trace", workload],
+        child_case, expected_rc=2)
+    report = run([uftrace, "report", "--no-pager", "-d", "trace"], child_case)
+    assert any(line.split()[-2:] == ["1000", "parent_work"]
+               for line in report.splitlines()), report
+    assert any(line.split()[-2:] == ["1", "child_work"]
+               for line in report.splitlines()), report
+    print("PASS killed_process (1000 calls, source locations recovered)")
+
+
 CASES = {
     "duplicate_symbols": duplicate_symbols,
     "fork_growth": fork_growth,
     "write_failure": write_failure,
     "python_command": python_command,
+    "killed_process": killed_process,
 }
 
 
