@@ -106,6 +106,63 @@ tree is correct. ASan, real-world project validation, and the full
 upstream C/C++ test suite are separate steps. Passing every check
 completes only the pilot, not production validation.
 
+## Production-oriented regression comparison
+
+`production_cases.py` is an independent standard-library test suite. It
+checks mixed include/exclude filters, module renaming inside a traced
+function, exit status validation, and the target's `__main__` namespace.
+It also covers coroutine cancellation, thread pool calls, C exceptions,
+and deep recursion. Coroutine counts are still execution segments, not
+logical task counts. The suite does not change the fixed pilot score.
+
+Build and install the baseline and candidate with matching compiler and
+Python settings into separate directories. For example, from a checkout
+containing the candidate and these tests:
+
+```bash
+ROOT="$PWD"
+git worktree add --detach ../uftrace-before \
+    901ee8c738317273a3825d414d532f8139a4fc19
+(
+    cd ../uftrace-before
+    ./configure --prefix="$PWD/.install"
+    make -j4
+    make install
+)
+./configure --prefix="$ROOT/.install"
+make -j4
+make install
+
+python3 tools/autoresearch/production_cases.py \
+    --before ../uftrace-before/.install/bin/uftrace \
+    --after "$ROOT/.install/bin/uftrace" \
+    --out ../production-results
+```
+
+The baseline is expected to fail four tests; the candidate should pass
+all six. The script exits nonzero if the candidate fails. Omit
+`--out` to use automatically removed temporary directories, or provide
+a new directory to retain plain, record, report, replay, metrics, and
+raw trace files. Use `--uftrace PATH` to test a single build.
+
+For a bounded microbenchmark, run 300,000 calls per trial and compare
+median end-to-end record time using the same binaries:
+
+```bash
+python3 tools/autoresearch/production_cases.py \
+    --before ../uftrace-before/.install/bin/uftrace \
+    --after "$ROOT/.install/bin/uftrace" \
+    --case hot_calls --repeat 3
+```
+
+The benchmark verifies the result and recorded call count on each run.
+Timing is diagnostic, not a correctness gate; it includes process
+startup and trace recording. The benchmark is excluded from the default
+suite. Use `--case NAME` to select individual tests.
+
+Spawned interpreter tracing and logical asyncio task attribution remain
+open; this suite is not a production certification.
+
 ## Expansion plan
 
 1. Phase 1: Fix the failing thread, spawn, and thread-filter cases.
